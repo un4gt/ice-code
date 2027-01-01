@@ -997,6 +997,7 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     waiting.steer_when_ready_run_id = Some(target_id);
     let queued_id = waiting.id;
     thread.queued.push(ice::orchestration::QueuedRun {
+        hold: None,
         run: waiting,
         fresh_context: false,
     });
@@ -1108,8 +1109,30 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     }
     assert!(layout.at("Paused 1 · Price").is_some());
     assert!(layout.at("Send now").is_some());
-    assert!(layout.containers.contains_key(&Id::from("composer-send")));
+    let resume = layout
+        .containers
+        .get(&Id::from("composer-resume"))
+        .ok_or("resume queue")?
+        .center();
+    assert!(!layout.containers.contains_key(&Id::from("composer-send")));
     assert!(!layout.containers.contains_key(&Id::from("composer-stop")));
+    let mut emitted = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved { position: resume },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        emitted.extend(
+            ui.prepare(
+                wb.view(&state, &settings, ui.viewport, false),
+                Some((Event::Mouse(event), resume)),
+            )
+            .1,
+        );
+    }
+    assert!(emitted.iter().any(|message| matches!(
+        message, Message::Composer(composer::Message::ResumeQueue(id)) if *id == queued_id
+    )));
     Ok(())
 }
 
@@ -2945,6 +2968,7 @@ async fn delegated_subagents_appear_in_thread_details_and_system_wakeups_stay_ou
     // Queue both a system delegated-task completion wakeup and a real user follow-up.
     let parent = state.workspace.thread_mut("parent")?;
     parent.queued.push(QueuedRun {
+        hold: None,
         run: Run::new(
             model.clone(),
             Default::default(),
@@ -2955,6 +2979,7 @@ async fn delegated_subagents_appear_in_thread_details_and_system_wakeups_stay_ou
         fresh_context: false,
     });
     parent.queued.push(QueuedRun {
+        hold: None,
         run: Run::new(
             model,
             Default::default(),

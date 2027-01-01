@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ice-delivery.workspace = true
 cosmic-text = "0.15"
 ice = { path = "../core" }
 ice-desktop-client = { path = "../desktop-client" }

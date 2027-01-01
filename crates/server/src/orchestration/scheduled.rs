@@ -342,13 +342,13 @@ impl Orchestration {
             if task.fresh_session {
                 task.thread_id = Some(thread_id.clone());
             }
-            thread.metadata.queue_held = false;
-            if thread.runs.last().is_some_and(|run| run.status.is_active()) {
+            thread.ensure_native_writable()?;
+            ice_delivery::check_compaction(thread, &run.prompt, !run.attachments.is_empty(), None)?;
+            if thread.metadata.queue_held
+                || thread.runs.last().is_some_and(|run| run.status.is_active())
+            {
                 run.delivery = Some(MessageDelivery::Queued);
-                thread.queued.push(QueuedRun {
-                    run,
-                    fresh_context: task.fresh_session,
-                });
+                ice_delivery::enqueue(thread, QueuedRun::new(run, task.fresh_session));
                 return Ok(None);
             }
             self.prepare_provider_switch(&mut draft, &thread_id, &run.model, task.fresh_session)?;

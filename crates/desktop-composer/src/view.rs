@@ -129,7 +129,7 @@ impl Composer {
                         )
                         .map(Message::ModelPicker),
                 )
-                .push(self.primary_button(active, picker_context, settings.preferences, cs))
+                .push(self.primary_button(thread, picker_context, settings.preferences, cs))
         };
         let controls = controls
             .align_y(Center)
@@ -169,7 +169,7 @@ impl Composer {
                 };
                 let preview =
                     ice_desktop_client::short(&ice::prompt_context::readable(prompt), 256);
-                let label = if thread.metadata.queue_held || stopping {
+                let label = if queued.hold.is_some() || thread.metadata.queue_held || stopping {
                     locale.paused_message(index + 1, &preview)
                 } else if active.is_some_and(|run| {
                     queued.run.steer_when_ready_run_id == Some(run.id) && run.is_compacting()
@@ -183,6 +183,7 @@ impl Composer {
                 let mut entry = row![preview].height(row_height).align_y(Center).spacing(4);
                 if thread.metadata.archived_at.is_none()
                     && !stopping
+                    && (!queued.run.is_compact_command() || thread.queued.len() == 1)
                     && active.is_none_or(|run| {
                         providers
                             .and_then(|catalogs| catalogs.get(&run.model.instance_id))
@@ -193,16 +194,22 @@ impl Composer {
                         queued: id,
                         target: active.map(|run| run.id),
                     });
+                    let send_label = if ice_delivery::can_resume(thread) && thread.queued.len() > 1
+                    {
+                        locale.send_and_resume()
+                    } else {
+                        locale.send_now()
+                    };
                     entry = if viewport.width < input_size * 25.0 {
                         entry.push(style::icon_button(
                             lucide::ARROW_UP,
-                            locale.send_now(),
+                            send_label,
                             ButtonStyle::Quiet,
                             send,
                         ))
                     } else {
                         entry.push(
-                            style::control(locale.send_now(), ButtonStyle::Quiet)
+                            style::control(send_label, ButtonStyle::Quiet)
                                 .size(shadcn_iced::button::Size::Sm)
                                 .text_size(input_size)
                                 .disabled(busy)

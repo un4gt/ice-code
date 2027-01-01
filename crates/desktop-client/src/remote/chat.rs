@@ -221,8 +221,13 @@ fn projection(value: &Value) -> io::Result<Thread> {
         if queued {
             run.steer_when_ready_run_id =
                 serde_json::from_value(entry["steerWhenReadyRunId"].clone())?;
-            thread.metadata.queue_held = entry["queueHeld"].as_bool().unwrap_or_default();
+            let held = entry["queueHeld"].as_bool().unwrap_or_default();
+            thread.metadata.queue_held |= held;
             thread.queued.push(QueuedRun {
+                hold: held.then(|| {
+                    serde_json::from_value(entry["iceQueueHoldReason"].clone())
+                        .unwrap_or(ice::orchestration::QueueHold::UserStopped)
+                }),
                 run,
                 fresh_context: entry["freshContext"].as_bool().unwrap_or_default(),
             });
@@ -677,6 +682,17 @@ impl Remote {
             }),
         };
         self.call("orchestration.dispatchCommand", command).await
+    }
+
+    pub async fn resume_queue(&self, thread: &str, expected_first: Uuid) -> io::Result<()> {
+        self.call(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "queue.resume", "threadId": thread, "expectedRunId": expected_first,
+                "commandId": Uuid::new_v4(),
+            }),
+        )
+        .await
     }
 
     pub async fn update_queued(

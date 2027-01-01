@@ -955,6 +955,10 @@ pub(super) async fn dispatch(
         ThreadCommand::StartQueued { thread_id, run_id } => {
             service.start_queued(&thread_id, run_id)?
         }
+        ThreadCommand::ResumeQueue {
+            thread_id,
+            expected_run_id,
+        } => service.resume_queue(&thread_id, expected_run_id)?,
         ThreadCommand::Promote {
             thread_id,
             queued_run_id,
@@ -1228,6 +1232,11 @@ enum ThreadCommand {
     CancelQueued { thread_id: String, run_id: Uuid },
     #[serde(rename = "queued-run.start")]
     StartQueued { thread_id: String, run_id: Uuid },
+    #[serde(rename = "queue.resume")]
+    ResumeQueue {
+        thread_id: String,
+        expected_run_id: Uuid,
+    },
     #[serde(rename = "queued-message.promote-to-steer")]
     Promote {
         thread_id: String,

@@ -1,6 +1,24 @@
 use super::Locale;
 use ice::orchestration::PermissionMode;
 
+impl Locale {
+    pub fn resume_queue(self, reason: Option<ice::orchestration::QueueHold>) -> &'static str {
+        use ice::orchestration::QueueHold::*;
+        match (self, reason) {
+            (Self::En, Some(ServerRestarted)) => "Resume queue after server restart",
+            (Self::En, Some(ProviderFailed)) => "The last turn failed. Resume queue",
+            (Self::En, Some(ProviderUnavailable)) => "Provider unavailable. Retry queue",
+            (Self::En, Some(InvalidRequest)) => "Check the queued message and retry",
+            (Self::En, _) => "Resume queue",
+            (Self::ZhCn, Some(ServerRestarted)) => "服务端已重启，继续发送排队消息",
+            (Self::ZhCn, Some(ProviderFailed)) => "上一轮执行失败，恢复队列",
+            (Self::ZhCn, Some(ProviderUnavailable)) => "提供方不可用，重试发送排队消息",
+            (Self::ZhCn, Some(InvalidRequest)) => "请检查排队消息后重试",
+            (Self::ZhCn, _) => "恢复队列",
+        }
+    }
+}
+
 pub struct Text {
     pub quote: &'static str,
     pub cite: &'static str,
@@ -471,6 +489,13 @@ impl Locale {
         match self {
             Self::En => format!("Paused {position} · {preview}"),
             Self::ZhCn => format!("已暂停 {position} · {preview}"),
+        }
+    }
+
+    pub fn send_and_resume(self) -> &'static str {
+        match self {
+            Self::En => "Send now and resume queue",
+            Self::ZhCn => "立即发送并恢复队列",
         }
     }
 

@@ -108,6 +108,7 @@ pub enum Message {
         queued: Uuid,
         target: Option<Uuid>,
     },
+    ResumeQueue(Uuid),
     QueuedSent(Result<(), String>),
     Stop(Uuid),
     Sent {
@@ -247,17 +248,10 @@ impl Draft {
         };
         !self.is_stopping(run)
             && !self.fresh_context
-            && !run.is_compact_command()
             && !(self.files.is_empty() && compact_command(prompt))
-            && model == &run.model
             && catalogs
                 .and_then(|catalog| catalog.get(&run.model.instance_id))
-                .is_some_and(|provider| {
-                    provider.driver.supports_steer()
-                        && !provider
-                            .driver
-                            .permission_change_requires_new_turn(&run.options, options)
-                })
+                .is_some_and(|provider| run.steer_compatible(model, options, provider.driver))
             && (run.status == ice::orchestration::RunStatus::Starting
                 || run.provider_turn_id.is_some())
     }
@@ -1069,12 +1063,33 @@ impl Composer {
                     |context| self.send(context, matches!(message, Message::SendAlternate)),
                 );
             }
-            Message::SendQueued { queued, target } => {
+            Message::SendQueued { queued, .. } | Message::ResumeQueue(queued) => {
                 let Some(context) = context else {
                     return Action::warning(i18n::composer().workspace_unavailable);
                 };
                 let Some(thread) = context.thread else {
                     return Action::None;
+                };
+                let resume = matches!(message, Message::ResumeQueue(_));
+                let target = if let Message::SendQueued { target, .. } = message {
+                    if !thread
+                        .queued
+                        .iter()
+                        .any(|item| item.run.id == queued && !item.run.is_system_delivery())
+                    {
+                        return Action::None;
+                    }
+                    target
+                } else {
+                    if !ice_delivery::can_resume(thread)
+                        || thread
+                            .queued
+                            .first()
+                            .is_none_or(|first| first.run.id != queued)
+                    {
+                        return Action::None;
+                    }
+                    None
                 };
                 if self.sending_queued
                     || active_run(Some(thread)).is_some_and(|run| self.current().is_stopping(run))
@@ -1084,10 +1099,6 @@ impl Composer {
                         .queue_edit
                         .as_ref()
                         .is_some_and(|edit| edit.id == queued)
-                    || !thread
-                        .queued
-                        .iter()
-                        .any(|q| q.run.id == queued && !q.run.is_system_delivery())
                 {
                     return Action::None;
                 }
@@ -1097,13 +1108,21 @@ impl Composer {
                     Service::Local(session) => {
                         let session = session.to_owned_service();
                         Task::future(async move {
-                            session.send_queued_now(&thread_id, queued, target).await
+                            if resume {
+                                session.resume_queue(&thread_id, queued).await
+                            } else {
+                                session.send_queued_now(&thread_id, queued, target).await
+                            }
                         })
                     }
                     Service::Remote(remote) => {
                         let remote = remote.clone();
                         Task::future(async move {
-                            remote.send_queued_now(&thread_id, queued, target).await
+                            if resume {
+                                remote.resume_queue(&thread_id, queued).await
+                            } else {
+                                remote.send_queued_now(&thread_id, queued, target).await
+                            }
                         })
                     }
                 };
@@ -1615,6 +1634,36 @@ fn active_run(thread: Option<&Thread>) -> Option<&Run> {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+
+    #[test]
+    fn stashing_preserves_the_next_context_reset_only_in_its_thread() -> Result<(), &'static str> {
+        for existing in ["", "draft B"] {
+            let mut composer = Composer::default();
+            composer.select(Some("project"), Some("a"));
+            let draft = composer.edit().ok_or("missing draft A")?;
+            draft.files.push(DraftFile::Selected("image.png".into()));
+            let _ = composer.update(Message::Stash, None);
+            let id = composer.stash.first().ok_or("missing stash")?.id;
+
+            composer.select(Some("project"), Some("b"));
+            let draft = composer.edit().ok_or("missing draft B")?;
+            draft.fresh_context = true;
+            draft.text.append_text(existing.to_owned());
+            let _ = composer.update(Message::RestoreStash(id), None);
+            assert_eq!(composer.current().files.len(), 1);
+            assert!(composer.current().fresh_context);
+
+            let _ = composer.update(Message::Stash, None);
+            assert!(composer.current().fresh_context);
+            let id = composer.stash.first().ok_or("missing swapped draft")?.id;
+            composer.select(Some("project"), Some("a"));
+            let _ = composer.update(Message::RestoreStash(id), None);
+            assert!(!composer.current().fresh_context);
+            composer.select(Some("project"), Some("b"));
+            assert!(composer.current().fresh_context);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pasting_first_image_keeps_editor_ready_for_typing()

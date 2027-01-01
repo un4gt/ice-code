@@ -211,6 +211,8 @@ pub trait ChatService: Send + Sync {
         target: Option<Uuid>,
     ) -> io::Result<()>;
 
+    async fn resume_queue(&self, thread_id: &str, expected_first: Uuid) -> io::Result<()>;
+
     fn update_queued(&self, thread_id: &str, queued: Uuid, update: QueueUpdate) -> io::Result<()>;
 
     fn interrupt(&self, thread_id: &str, run: Uuid) -> io::Result<()>;

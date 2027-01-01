@@ -164,10 +164,7 @@ impl Orchestration {
                     Vec::new(),
                 );
                 run.delivery = Some(MessageDelivery::Queued);
-                thread.queued.push(QueuedRun {
-                    run,
-                    fresh_context: false,
-                });
+                ice_delivery::enqueue(thread, QueuedRun::new(run, false));
                 wakeups.push(thread.id.clone());
             } else if current["state"] == "merged"
                 && !thread.runs.last().is_some_and(|run| run.status.is_active())

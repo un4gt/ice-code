@@ -25,7 +25,6 @@ pub(super) struct Entry {
     pub(super) files: Vec<DraftFile>,
     references: Vec<Reference>,
     selection: model_picker::Selection,
-    fresh_context: bool,
 }
 
 impl Composer {
@@ -69,7 +68,7 @@ impl Composer {
             Message::Stash => None,
             _ => return Action::None,
         };
-        // Selecting a stash while typing swaps it with the current draft.
+        // /clear applies to this conversation's next send, even across draft swaps.
         if let Some(preview) = preview {
             self.stash.insert(
                 0,
@@ -81,7 +80,6 @@ impl Composer {
                     files: std::mem::take(&mut draft.files),
                     references: std::mem::take(&mut draft.references),
                     selection: draft.selection.clone(),
-                    fresh_context: std::mem::take(&mut draft.fresh_context),
                 },
             );
         }
@@ -89,10 +87,9 @@ impl Composer {
             draft.text = entry.text;
             draft.files = entry.files;
             draft.references = entry.references;
-            // Never change another conversation's provider, permissions or reset flag.
+            // Never change another conversation's provider or permissions.
             if entry.source == source {
                 draft.selection = entry.selection;
-                draft.fresh_context = entry.fresh_context;
             }
         }
         draft.skill_request = None;

@@ -361,6 +361,20 @@ impl Run {
         self.delegated_task_completion_id().is_some()
     }
 
+    /// Steer reuses a native turn, so it cannot change the model or live permissions.
+    pub fn steer_compatible(
+        &self,
+        model: &ModelSelection,
+        options: &TurnOptions,
+        driver: crate::provider::ProviderDriver,
+    ) -> bool {
+        !self.stop_requested
+            && !self.is_compact_command()
+            && &self.model == model
+            && driver.supports_steer()
+            && !driver.permission_change_requires_new_turn(&self.options, options)
+    }
+
     /// A user could still send a real follow-up during an old automatic turn.
     pub fn chat_message_id(&self) -> Option<&str> {
         if self.is_system_delivery() {
@@ -371,13 +385,33 @@ impl Run {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueHold {
+    UserStopped,
+    ServerRestarted,
+    ProviderFailed,
+    ProviderUnavailable,
+    InvalidRequest,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct QueuedRun {
     pub run: Run,
     pub fresh_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<QueueHold>,
 }
 
 impl QueuedRun {
+    pub fn new(run: Run, fresh_context: bool) -> Self {
+        Self {
+            run,
+            fresh_context,
+            hold: None,
+        }
+    }
+
     pub fn can_steer(&self, active: &Run, driver: crate::provider::ProviderDriver) -> bool {
         !self.fresh_context
             && self.run.output_schema.is_none()
@@ -386,11 +420,8 @@ impl QueuedRun {
             && self.run.restart_of.is_none()
             && !self.run.is_compact_command()
             && active.status == RunStatus::Running
-            && !active.stop_requested
             && active.provider_turn_id.is_some()
-            && active.model == self.run.model
-            && driver.supports_steer()
-            && !driver.permission_change_requires_new_turn(&active.options, &self.run.options)
+            && active.steer_compatible(&self.run.model, &self.run.options, driver)
     }
 }
 

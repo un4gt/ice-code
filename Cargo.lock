@@ -3296,6 +3296,7 @@ dependencies = [
  "hostname",
  "ice",
  "ice-code-mcp",
+ "ice-delivery",
  "ice-provider",
  "ice-provider-acp",
  "ice-provider-antigravity",
@@ -3336,6 +3337,15 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ice-delivery"
+version = "0.8.5"
+dependencies = [
+ "ice",
+ "serde",
+ "uuid",
 ]
 
 [[package]]
@@ -3426,6 +3436,7 @@ dependencies = [
  "cosmic-text",
  "ice",
  "ice-code-server",
+ "ice-delivery",
  "ice-desktop-client",
  "ice-desktop-i18n",
  "ice-desktop-platform",

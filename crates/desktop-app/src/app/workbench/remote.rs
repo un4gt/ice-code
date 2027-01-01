@@ -262,6 +262,7 @@ impl Workspace {
                 | composer::Message::SendAlternate
                 | composer::Message::Stop(_)
                 | composer::Message::SendQueued { .. }
+                | composer::Message::ResumeQueue(_)
                 | composer::Message::EditQueued(_)
                 | composer::Message::SaveQueued(_)
                 | composer::Message::RemoveQueued(_),

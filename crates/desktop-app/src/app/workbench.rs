@@ -2374,6 +2374,7 @@ impl Workbench {
             composer::Message::Send
                 | composer::Message::SendAlternate
                 | composer::Message::SendQueued { .. }
+                | composer::Message::ResumeQueue(_)
                 | composer::Message::CompactContext(_)
         ) {
             return Action::Task(Task::none());

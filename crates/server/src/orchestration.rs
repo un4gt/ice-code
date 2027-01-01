@@ -307,7 +307,7 @@ impl Orchestration {
             ),
             TryLockError::Error(error) => error,
         })?;
-        let (database, mut workspace) = persistence::WorkspaceDb::open(directory)?;
+        let (mut database, mut workspace) = persistence::WorkspaceDb::open(directory)?;
         let mut configuration_error = environment_settings::load(&config, &mut workspace)
             .err()
             .map(|error| format!("Could not load environment settings: {error}"));
@@ -322,6 +322,10 @@ impl Orchestration {
         });
         let codex_override = env::var_os("ICE_CODEX_BIN").filter(|value| !value.is_empty());
         workspace.recover_runs();
+        if ice_delivery::recover(&mut workspace)? {
+            workspace.sequence += 1;
+            database.save(&workspace)?;
+        }
         review_guides::recover(&mut workspace);
         for task in workspace.scheduled_tasks.values_mut() {
             if task.last_run_status == ice::orchestration::ScheduledRunStatus::Running
@@ -1140,7 +1144,7 @@ impl Orchestration {
                 prompt.options,
             )?;
             if id.is_some() {
-                thread.metadata.queue_held = false;
+                ice_delivery::release(thread);
                 if let Some(last) = thread.runs.last_mut() {
                     last.output_schema = prompt.output_schema;
                     last.fresh_context = fresh_context;
@@ -1203,10 +1207,15 @@ impl Orchestration {
         }
         run.stop_requested = true;
         let queued = thread.queued.len();
-        thread.metadata.queue_held |= queued > 0;
+        ice_delivery::hold_pending(thread, ice::orchestration::QueueHold::UserStopped);
         self.commit(store, draft)?;
         tracing::info!(thread_id, run_id = %id, queued, "user requested stop");
         Self::interrupt_run(store, thread_id, id)
+    }
+
+    pub(crate) fn interrupt_for_handoff(&self, thread_id: &str, id: Uuid) -> io::Result<()> {
+        let store = self.lock()?;
+        Self::interrupt_run(&store, thread_id, id).map(|_| ())
     }
 
     fn interrupt_run(store: &Store, thread_id: &str, id: Uuid) -> io::Result<u64> {
@@ -1477,6 +1486,10 @@ impl Orchestration {
                 run.stop_requested = *stop.borrow();
                 let scheduled = run.scheduled_task.map(|id| (id, run.error.clone()));
                 if status == RunStatus::Failed {
+                    ice_delivery::hold_pending(
+                        thread,
+                        ice::orchestration::QueueHold::ProviderFailed,
+                    );
                     thread.wake_for_attention(OffsetDateTime::now_utc());
                 }
                 if thread.metadata.settle_after_run == Some(job.id) {
@@ -1525,16 +1538,15 @@ impl Orchestration {
                 draft.sequence = store.workspace.sequence + 1;
                 if let Err(error) = store.database.save(&draft) {
                     tracing::error!(kind = ?error.kind(), "could not save provider run");
-                    draft
-                        .thread_mut(&job.thread_id)
-                        .expect("thread exists")
-                        .runs
-                        .last_mut()
-                        .expect("run exists")
-                        .finish(
-                            RunStatus::Failed,
-                            Some(format!("Could not save run: {error}")),
-                        );
+                    let thread = draft.thread_mut(&job.thread_id).expect("thread exists");
+                    ice_delivery::hold_pending(
+                        thread,
+                        ice::orchestration::QueueHold::ProviderFailed,
+                    );
+                    thread.runs.last_mut().expect("run exists").finish(
+                        RunStatus::Failed,
+                        Some(format!("Could not save run: {error}")),
+                    );
                 }
                 self.publish(&mut store, draft);
             }
@@ -1648,9 +1660,20 @@ impl Orchestration {
         let mut usage_baseline = None;
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
         let mut pending_questions = HashMap::<RequestId, Uuid>::new();
+        let mut completion_pending = false;
         let mut seen_async_questions = std::collections::HashSet::<String>::new();
         let mut after_compaction = std::collections::VecDeque::new();
         loop {
+            // The UI clears requests when it queues the answer. Wait until the
+            // provider has actually received every answer before steering.
+            if completion_pending && pending_approvals.is_empty() && pending_questions.is_empty() {
+                completion_pending = false;
+                if !*stop.borrow()
+                    && let Err(error) = self.steer_completion(provider, &turn, job).await
+                {
+                    tracing::warn!(kind = ?error.kind(), "could not steer delegated results into the active turn");
+                }
+            }
             // Deliver on the turn's worker before reading another event. Sending a control
             // request and awaiting its response here would block the same worker.
             if let Some(queued_id) = after_compaction.pop_front()
@@ -1696,9 +1719,7 @@ impl Orchestration {
                     Some(command) = commands.recv() => {
                         match command {
                             RunControl::DeliverCompletion => {
-                                if let Err(error) = self.steer_completion(provider, &turn, job).await {
-                                    tracing::warn!(kind = ?error.kind(), "could not steer delegated results into the active turn");
-                                }
+                                completion_pending = true;
                             }
                             RunControl::Background(command,response)=>provider.background(&turn,command,response),
                             RunControl::Approval { id, approved } => {

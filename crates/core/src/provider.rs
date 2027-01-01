@@ -175,6 +175,16 @@ pub struct SessionExports {
     pub codex_copy: bool,
 }
 
+/// Request types the adapter can surface and answer during a live turn.
+/// The selected permission mode still decides which tools require approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InteractionCapabilities {
+    pub command_approval: bool,
+    pub file_change_approval: bool,
+    pub apply_patch_approval: bool,
+    pub structured_questions: bool,
+}
+
 pub struct InstanceEdit {
     pub driver: ProviderDriver,
     pub display_name: String,
@@ -213,6 +223,30 @@ impl ProviderDriver {
 
     pub fn has_launch_settings(self) -> bool {
         matches!(self, Self::Claude | Self::Pi | Self::Antigravity)
+    }
+
+    pub fn interaction_capabilities(self) -> InteractionCapabilities {
+        let approvals = InteractionCapabilities {
+            command_approval: true,
+            file_change_approval: true,
+            apply_patch_approval: false,
+            structured_questions: false,
+        };
+        match self {
+            Self::Codex => InteractionCapabilities {
+                apply_patch_approval: true,
+                structured_questions: true,
+                ..approvals
+            },
+            Self::Claude | Self::OpenCode | Self::Pi | Self::Antigravity => {
+                InteractionCapabilities {
+                    structured_questions: true,
+                    ..approvals
+                }
+            }
+            // Generic ACP handles permission requests but does not negotiate elicitation.
+            Self::Acp => approvals,
+        }
     }
 
     pub fn supports_steer(self) -> bool {
@@ -809,6 +843,7 @@ mod tests {
             Vec::new(),
         );
         let mut queued = QueuedRun {
+            hold: None,
             run: Run::new(
                 active.model.clone(),
                 TurnOptions::default(),

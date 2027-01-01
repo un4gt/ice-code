@@ -456,14 +456,13 @@ async fn handoff(context: &Context<'_>, input: Handoff) -> Result<Value> {
                 Vec::new(),
             );
             run.delivery = Some(MessageDelivery::Queued);
-            thread.queued.insert(
-                0,
-                QueuedRun {
-                    run,
-                    fresh_context: false,
-                },
-            );
-            thread.metadata.queue_held = false;
+            ice_delivery::check_compaction(thread, &run.prompt, false, None)?;
+            let queued = QueuedRun::new(run, false);
+            if thread.metadata.queue_held {
+                ice_delivery::enqueue(thread, queued);
+            } else {
+                thread.queued.insert(0, queued);
+            }
         }
         Ok(())
     })?;
@@ -475,7 +474,7 @@ async fn handoff(context: &Context<'_>, input: Handoff) -> Result<Value> {
     };
     context
         .service
-        .interrupt(&context.caller.thread_id, context.caller.run_id)?;
+        .interrupt_for_handoff(&context.caller.thread_id, context.caller.run_id)?;
     Ok(
         json!({"worktreePath":path,"branch":branch,"baseRef":base_ref,"startedFromOrigin":from_origin,
         "setupScript":setup,"continuation":continuation_status,

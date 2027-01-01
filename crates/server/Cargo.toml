@@ -8,6 +8,7 @@ name = "ice-server"
 path = "src/main.rs"
 
 [dependencies]
+ice-delivery.workspace = true
 async-trait = "0.1"
 ice-session.workspace = true
 ice-workspace = { path = "../workspace" }

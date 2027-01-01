@@ -46,6 +46,7 @@ async fn rollback_requires_the_confirmed_native_suffix_and_reserves_only_its_thr
     let thread = workspace.thread_mut("t")?;
     thread.metadata.inherited_runs = 0;
     thread.queued.push(QueuedRun {
+        hold: None,
         run: thread.runs[1].clone(),
         fresh_context: false,
     });

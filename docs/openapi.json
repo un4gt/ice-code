@@ -3781,6 +3781,10 @@
               "threadId": "string",
               "runId": "uuid"
             },
+            "queue.resume": {
+              "threadId": "string",
+              "expectedRunId": "uuid (observed first queued run)"
+            },
             "queued-message.promote-to-steer": {
               "threadId": "string",
               "queuedRunId": "uuid",

@@ -1,4 +1,4 @@
-use ice::orchestration::Run;
+use ice::orchestration::Thread;
 use ice_ui::Element;
 use ice_ui::tooltip::tooltip;
 use iced::{
@@ -16,6 +16,7 @@ pub enum PrimaryAction {
     Send,
     Steer,
     Queue,
+    Resume,
     Sending,
     Stop,
 }
@@ -48,6 +49,7 @@ impl PrimaryAction {
             Self::Send => lucide::ARROW_UP.sized(16).into(),
             Self::Steer => lucide::CORNER_UP_RIGHT.sized(16).into(),
             Self::Queue => lucide::LIST_PLUS.sized(16).into(),
+            Self::Resume => lucide::PLAY.sized(16).into(),
             Self::Sending => spinner().size(16.0).into(),
             Self::Stop => container(Space::new().width(8).height(8))
                 .style(move |_| container::Style {
@@ -120,13 +122,14 @@ impl PrimaryAction {
 impl Composer {
     pub(super) fn primary_button(
         &self,
-        active: Option<&Run>,
+        thread: Option<&Thread>,
         picker: Option<model_picker::Context<'_>>,
         preferences: Preferences,
         cs: Colors,
     ) -> Element<'static, Message> {
         let locale = i18n::current();
         let ct = locale.composer();
+        let active = super::active_run(thread);
         let draft = self.current();
         let prompt = draft.text.text();
         let has_content =
@@ -151,6 +154,26 @@ impl Composer {
         };
         if active.is_some() && !has_content {
             return stop_button().into();
+        }
+        if !has_content
+            && let Some(thread) = thread.filter(|thread| ice_delivery::can_resume(thread))
+            && let Some(first) = thread.queued.first()
+        {
+            let ready = !draft.choosing
+                && draft.queue_edit.is_none()
+                && (!first.run.is_compact_command() || thread.queued.len() == 1)
+                && !draft.sending
+                && draft.pending.is_none()
+                && draft.queue_request.is_none()
+                && draft.compact_request.is_none()
+                && !self.sending_queued;
+            return container(PrimaryAction::Resume.button_with_colors(
+                locale.resume_queue(first.hold).into(),
+                ready.then_some(Message::ResumeQueue(first.run.id)),
+                cs,
+            ))
+            .id(self.widget_id("composer-resume"))
+            .into();
         }
         // Click and Enter share send-time validation and feedback.
         let enabled = has_content
@@ -183,6 +206,8 @@ impl Composer {
                 FollowUpBehavior::Queue => PrimaryAction::Queue,
             };
             (kind, label)
+        } else if thread.is_some_and(ice_delivery::can_resume) {
+            (PrimaryAction::Send, locale.send_and_resume().into())
         } else {
             (
                 PrimaryAction::Send,

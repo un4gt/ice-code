@@ -1,20 +1,8 @@
-use ice::orchestration::{MessageDelivery, QueuedRun};
+use ice::orchestration::{MessageDelivery, QueueHold, QueuedRun};
+pub(crate) use ice_delivery::DeliveryMode;
+use ice_delivery::{Route, Start};
 
 use super::*;
-
-#[derive(Clone, Copy, Default, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DeliveryMode {
-    #[default]
-    Auto,
-    Queue,
-    Steer,
-    Restart,
-    #[serde(skip)]
-    Dispatch(ice::provider::DispatchMode),
-    #[serde(skip)]
-    ClientIntent(Option<ice::provider::FollowUp>),
-}
 
 pub(crate) struct Delivery {
     pub(crate) run_id: Uuid,
@@ -31,16 +19,6 @@ pub(crate) enum QueueChange {
     Reorder {
         before: Option<Uuid>,
     },
-}
-
-// Consuming a single paused message must not release the rest. Once the
-// queue drains, the hold no longer applies to future follow-ups.
-fn take_queued(thread: &mut Thread, position: usize) -> QueuedRun {
-    let queued = thread.queued.remove(position);
-    if thread.queued.is_empty() {
-        thread.metadata.queue_held = false;
-    }
-    queued
 }
 
 impl Delivery {
@@ -75,15 +53,7 @@ impl Delivery {
 
 impl Prompt {
     pub(super) fn check_compaction_queue(&self, thread: &Thread) -> io::Result<()> {
-        if !thread.queued.is_empty()
-            && self.attachments.is_empty()
-            && ice::orchestration::compact_command(&self.text)
-        {
-            return Err(invalid(
-                "Wait for queued messages to finish before compacting.",
-            ));
-        }
-        Ok(())
+        ice_delivery::check_compaction(thread, &self.text, !self.attachments.is_empty(), None)
     }
 }
 
@@ -116,101 +86,40 @@ impl Orchestration {
             let model = prompt.model.as_ref().unwrap_or(&thread.model);
             self.validate_model(model, Some(&thread.project_id))?;
             self.validate_options(model, &prompt.options)?;
-            let mode = if fresh_context || prompt.output_schema.is_some() {
-                DeliveryMode::Queue
-            } else {
-                mode
-            };
-            let active = thread.runs.last().filter(|run| run.status.is_active());
-            if active.is_some() {
-                // Follow-ups can restart the turn and release a held queue without apply_prompt.
-                prompt.check_compaction_queue(thread)?;
-            }
-            use ice::provider::DispatchMode;
-            // The worker installs its control channel before opening the native turn.
-            let allow_starting_steer = matches!(
-                mode,
-                DeliveryMode::ClientIntent(_)
-                    | DeliveryMode::Dispatch(DispatchMode::SteerActive { .. })
-            );
-            let mode = match mode {
-                DeliveryMode::ClientIntent(intent) => match active {
-                    None => DeliveryMode::Auto,
-                    Some(run) => {
-                        use ice::provider::FollowUp;
-                        let id = &run.model.instance_id;
-                        let preferred = intent
-                            .or_else(|| {
-                                store
-                                    .workspace
-                                    .environment_preferences
-                                    .provider_model_preferences
-                                    .as_ref()?
-                                    .get(id)
-                                    .map(|p| p.follow_up)
-                            })
-                            .unwrap_or_default();
-                        let native = self
-                            .catalog
-                            .borrow()
-                            .get(id)
-                            .is_some_and(|p| p.driver.supports_steer());
-                        match preferred {
-                            FollowUp::Steer if native && model == &run.model => DeliveryMode::Steer,
-                            // A saved preference cannot decide a pending approval.
-                            FollowUp::Restart if intent.is_none() && !run.approvals.is_empty() => {
-                                DeliveryMode::Queue
-                            }
-                            FollowUp::Restart => DeliveryMode::Restart,
-                            _ => DeliveryMode::Queue,
-                        }
-                    }
+            prompt.check_compaction_queue(thread)?;
+            let instance = thread
+                .runs
+                .last()
+                .filter(|run| run.status.is_active())
+                .map_or(&thread.model.instance_id, |run| &run.model.instance_id);
+            let driver = self
+                .catalog
+                .borrow()
+                .get(instance)
+                .map(|catalog| catalog.driver);
+            let preference = store
+                .workspace
+                .environment_preferences
+                .provider_model_preferences
+                .as_ref()
+                .and_then(|preferences| preferences.get(instance))
+                .map(|preferences| preferences.follow_up)
+                .unwrap_or_default();
+            let route = ice_delivery::route(
+                thread,
+                ice_delivery::Request {
+                    mode,
+                    driver,
+                    preference,
+                    model,
+                    options: &prompt.options,
+                    requires_own_turn: fresh_context
+                        || prompt.output_schema.is_some()
+                        || (prompt.attachments.is_empty()
+                            && ice::orchestration::compact_command(&prompt.text)),
                 },
-                DeliveryMode::Dispatch(DispatchMode::StartImmediately) if active.is_some() => {
-                    return Err(invalid(
-                        "A turn is already running. Choose a follow-up action.",
-                    ));
-                }
-                DeliveryMode::Dispatch(DispatchMode::StartImmediately) => DeliveryMode::Auto,
-                DeliveryMode::Dispatch(DispatchMode::QueueAfterActive) => DeliveryMode::Queue,
-                DeliveryMode::Dispatch(
-                    dispatch @ (DispatchMode::SteerActive { target_run_id }
-                    | DispatchMode::RestartActive { target_run_id }),
-                ) => {
-                    if active.is_none_or(|r| r.id != target_run_id) {
-                        return Err(invalid("The target turn is no longer active."));
-                    }
-                    if matches!(dispatch, DispatchMode::RestartActive { .. }) {
-                        DeliveryMode::Restart
-                    } else {
-                        if active.is_some_and(|r| &r.model != model) {
-                            return Err(invalid(
-                                "Steer uses the active model. Choose Queue or Interrupt & send to switch models.",
-                            ));
-                        }
-                        DeliveryMode::Steer
-                    }
-                }
-                mode => mode,
-            };
-            let steerable = active.filter(|run| {
-                (allow_starting_steer && run.status == RunStatus::Starting)
-                    || (run.status == RunStatus::Running && run.provider_turn_id.is_some())
-            });
-            if matches!(mode, DeliveryMode::Steer) && steerable.is_none()
-                || matches!(mode, DeliveryMode::Restart) && active.is_none()
-            {
-                return Err(invalid("The thread has no steerable run."));
-            }
-            let steer = steerable.filter(|run| {
-                matches!(mode, DeliveryMode::Steer | DeliveryMode::Auto)
-                    && !self.requires_permission_change(run, &prompt.options)
-            });
-            let after_compaction = steer.filter(|run| run.is_compacting());
-            if let Some(run) = steer
-                && after_compaction.is_none()
-            {
-                let id = run.id;
+            )?;
+            if let Route::Steer(id) = route {
                 let message = SteeredMessage {
                     id: prompt.id,
                     receipt: None,
@@ -219,9 +128,7 @@ impl Orchestration {
                     created_at: timestamp(),
                 };
                 (id, Self::request_steer(&store, id, message, None)?)
-            } else if let Some(active) = active {
-                let active_id = active.id;
-                let restart = matches!(mode, DeliveryMode::Restart);
+            } else if route != Route::Start {
                 let mut run = Run::new(
                     model.clone(),
                     prompt.options,
@@ -230,34 +137,15 @@ impl Orchestration {
                     prompt.attachments,
                 );
                 run.output_schema = prompt.output_schema;
-                run.restart_of = restart.then_some(active_id);
-                run.delivery = Some(if restart {
-                    MessageDelivery::Restarted
-                } else {
-                    MessageDelivery::Queued
-                });
-                let delivery = Delivery::queued(&run);
-                let mut queued = QueuedRun { run, fresh_context };
-                if let Some(target) = after_compaction
-                    && !target.is_compact_command()
-                    && self
-                        .catalog
-                        .borrow()
-                        .get(&target.model.instance_id)
-                        .is_some_and(|provider| queued.can_steer(target, provider.driver))
-                {
-                    queued.run.steer_when_ready_run_id = Some(target.id);
-                }
-                if restart {
-                    thread.queued.insert(0, queued);
-                    thread.metadata.queue_held = false;
-                } else {
-                    // A queue request can arrive after Stop but before the worker exits.
-                    thread.metadata.queue_held |= active.stop_requested;
-                    thread.queued.push(queued);
-                }
+                let queued = ice_delivery::queue_follow_up(
+                    thread,
+                    QueuedRun::new(run, fresh_context),
+                    route,
+                )?;
+                let delivery = Delivery::queued(queued);
+                let restart = queued.restart_of;
                 self.commit(&mut store, draft)?;
-                if restart {
+                if let Some(active_id) = restart {
                     Self::interrupt_run(&store, thread_id, active_id)?;
                 }
                 return Ok(delivery);
@@ -309,6 +197,11 @@ impl Orchestration {
             .ok_or_else(not_found)?;
         match change {
             QueueChange::Edit { text, attachments } => {
+                let has_attachments = !attachments
+                    .as_ref()
+                    .unwrap_or(&thread.queued[index].run.attachments)
+                    .is_empty();
+                ice_delivery::check_compaction(thread, &text, has_attachments, Some(queued_id))?;
                 let run = &mut thread.queued[index].run;
                 if let Some(attachments) = attachments {
                     run.attachments = attachments;
@@ -328,7 +221,7 @@ impl Orchestration {
                 }
             }
             QueueChange::Cancel => {
-                let queued = take_queued(thread, index);
+                let queued = ice_delivery::remove(thread, index);
                 thread
                     .cancelled_queue
                     .insert(queued_id, queued.run.message_id);
@@ -399,6 +292,8 @@ impl Orchestration {
         {
             return Err(invalid("The target run is no longer steerable."));
         }
+        self.validate_model(&queued.run.model, Some(&thread.project_id))?;
+        self.validate_options(&queued.run.model, &queued.run.options)?;
         Ok(SteeredMessage {
             id: queued.run.message_id.clone(),
             receipt: None,
@@ -406,17 +301,6 @@ impl Orchestration {
             attachments: queued.run.attachments.clone(),
             created_at: timestamp(),
         })
-    }
-
-    fn requires_permission_change(&self, run: &Run, next: &TurnOptions) -> bool {
-        self.catalog
-            .borrow()
-            .get(&run.model.instance_id)
-            .is_some_and(|catalog| {
-                catalog
-                    .driver
-                    .permission_change_requires_new_turn(&run.options, next)
-            })
     }
 
     fn request_steer(
@@ -507,7 +391,7 @@ impl Orchestration {
         if let Some(id) = queued_run
             && let Some(position) = thread.queued.iter().position(|queued| queued.run.id == id)
         {
-            take_queued(thread, position);
+            ice_delivery::remove(thread, position);
         }
         let run = thread
             .runs
@@ -532,56 +416,31 @@ impl Orchestration {
         store: &mut Store,
         thread_id: &str,
     ) -> io::Result<()> {
-        if store.shutting_down {
-            return Ok(());
-        }
-        let Some(thread) = store.workspace.threads.get(thread_id) else {
-            return Ok(());
-        };
-        if thread.metadata.queue_held
-            || thread.metadata.native_handoff_id.is_some()
-            || thread.metadata.native_rollback.is_some()
-            || thread.metadata.archived_at.is_some()
-            || thread.runs.last().is_some_and(|run| run.status.is_active())
+        if store.shutting_down
+            || store
+                .workspace
+                .threads
+                .summary(thread_id)
+                .is_none_or(|thread| thread.metadata.queue_held || thread.queued.is_empty())
         {
             return Ok(());
         }
-        let Some(queued) = thread.queued.first() else {
-            return Ok(());
-        };
-        if !self
-            .catalog
-            .borrow()
-            .get(&queued.run.model.instance_id)
-            .is_some_and(|catalog| {
-                catalog.available && catalog.enabled_for(Some(&thread.project_id))
-            })
-        {
-            return Ok(());
-        }
-        self.start_queued_at(store, thread_id, 0)
+        self.start_queued_at(store, thread_id, Start::Automatic)
     }
 
     pub(crate) fn start_queued(self: &Arc<Self>, thread_id: &str, run_id: Uuid) -> io::Result<u64> {
         let mut store = self.lock()?;
-        let thread = store
-            .workspace
-            .threads
-            .get(thread_id)
-            .ok_or_else(|| invalid("The thread was not found."))?;
-        if store.shutting_down
-            || thread.metadata.archived_at.is_some()
-            || thread.runs.last().is_some_and(|run| run.status.is_active())
-        {
-            return Err(invalid("The thread cannot start a queued message now."));
-        }
-        let position = thread
-            .queued
-            .iter()
-            .position(|q| q.run.id == run_id && !q.run.is_system_delivery())
-            .ok_or_else(|| invalid("The queued message was not found."))?;
-        self.validate_model(&thread.queued[position].run.model, Some(&thread.project_id))?;
-        self.start_queued_at(&mut store, thread_id, position)?;
+        self.start_queued_at(&mut store, thread_id, Start::SendNow(run_id))?;
+        Ok(store.workspace.sequence)
+    }
+
+    pub(crate) fn resume_queue(
+        self: &Arc<Self>,
+        thread_id: &str,
+        expected_first: Uuid,
+    ) -> io::Result<u64> {
+        let mut store = self.lock()?;
+        self.start_queued_at(&mut store, thread_id, Start::Resume { expected_first })?;
         Ok(store.workspace.sequence)
     }
 
@@ -589,30 +448,62 @@ impl Orchestration {
         self: &Arc<Self>,
         store: &mut Store,
         thread_id: &str,
-        position: usize,
+        action: Start,
     ) -> io::Result<()> {
+        if store.shutting_down {
+            return Err(invalid("The server is shutting down."));
+        }
         let mut draft = store.workspace.clone();
         let thread = draft.thread_mut(thread_id)?;
-        let mut queued = take_queued(thread, position);
-        queued.run.steer_when_ready_run_id = None;
-        self.prepare_provider_switch(
-            &mut draft,
-            thread_id,
-            &queued.run.model,
-            queued.fresh_context,
-        )?;
+        let next = ice_delivery::take_next(thread, action, |project_id, run| {
+            self.validate_model(&run.model, Some(project_id))
+                .map_err(|error| (QueueHold::ProviderUnavailable, error))?;
+            self.validate_options(&run.model, &run.options)
+                .map_err(|error| (QueueHold::InvalidRequest, error))
+        });
+        let prepared = next.and_then(|queued| {
+            queued
+                .map(|item| self.prepare_queued_job(&mut draft, thread_id, item))
+                .transpose()
+                .map_err(|error| (QueueHold::InvalidRequest, error))
+        });
+        let job = match prepared {
+            Ok(Some(job)) => job,
+            Ok(None) => return Ok(()),
+            Err((reason, error)) => {
+                if action != Start::Automatic {
+                    return Err(error);
+                }
+                // Discard partial provider switches and restore the original queue order.
+                let mut paused = store.workspace.clone();
+                ice_delivery::hold(paused.thread_mut(thread_id)?, reason);
+                self.commit(store, paused)?;
+                tracing::warn!(thread_id, ?reason, kind = ?error.kind(), "paused queued delivery");
+                return Ok(());
+            }
+        };
+        self.commit(store, draft)?;
+        self.spawn_job(store, job);
+        Ok(())
+    }
+
+    fn prepare_queued_job(
+        &self,
+        draft: &mut Workspace,
+        thread_id: &str,
+        mut queued: QueuedRun,
+    ) -> io::Result<Job> {
+        self.prepare_provider_switch(draft, thread_id, &queued.run.model, queued.fresh_context)?;
         queued.run.fresh_context = queued.fresh_context;
         let thread = draft.thread_mut(thread_id)?;
         thread.select_model(queued.run.model.clone())?;
         thread.runs.push(queued.run);
-        let job = Job::new(
-            &draft,
-            &draft.threads[thread_id],
-            draft.threads[thread_id].runs.last().expect("queued run"),
-        );
-        self.commit(store, draft)?;
-        self.spawn_job(store, job);
-        Ok(())
+        let thread = &draft.threads[thread_id];
+        let run = thread
+            .runs
+            .last()
+            .ok_or_else(|| io::Error::other("Queued run did not start"))?;
+        Ok(Job::new(draft, thread, run))
     }
 
     pub(crate) fn interrupt_delivery(
@@ -651,8 +542,7 @@ impl Orchestration {
             for (thread, run) in stopped {
                 Self::interrupt_run(&store, &thread, run)?;
             }
-        }
-        if let (Some(id), "interrupt_requested") = response {
+        } else if let (Some(id), "interrupt_requested") = response {
             Self::interrupt_run(&store, thread_id, id)?;
         }
         Ok(response)
@@ -749,7 +639,10 @@ impl Orchestration {
                 run.questions.retain(|item| item.id != request);
             }
         }
-        self.commit(&mut store, draft)
+        let sequence = self.commit(&mut store, draft)?;
+        // Message-based questions have no native request in the turn worker.
+        self.deliver_completed_tasks(&store);
+        Ok(sequence)
     }
 
     pub(crate) fn dismiss_question(
@@ -777,7 +670,9 @@ impl Orchestration {
         if !removed {
             return Err(invalid("The request cannot be dismissed."));
         }
-        self.commit(&mut store, draft)
+        let sequence = self.commit(&mut store, draft)?;
+        self.deliver_completed_tasks(&store);
+        Ok(sequence)
     }
 }
 
@@ -1062,11 +957,32 @@ mod tests {
         let ActiveThread { id, .. } = start_active(&service, dir.path())?;
         service.interrupt("t", id)?;
         assert!(!service.read(|ws| ws.threads["t"].metadata.queue_held)?);
-        service
+        let first = service
             .deliver("t", prompt("late"), DeliveryMode::Queue, false, |_| Ok(()))
             .await?;
         assert!(service.read(|ws| ws.threads["t"].metadata.queue_held)?);
         service.lock()?.active.remove(&id);
+        service.change_queued("t", first.run_id, QueueChange::Cancel, |_| Ok(()))?;
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].finish(RunStatus::Interrupted, None);
+            Ok(())
+        })?;
+        let delayed = service
+            .deliver(
+                "t",
+                prompt("after stop"),
+                DeliveryMode::Dispatch(DispatchMode::QueueAfterActive),
+                false,
+                |_| Ok(()),
+            )
+            .await?;
+        assert_eq!(delayed.status, "queued");
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs.len(), 1);
+            assert!(thread.metadata.queue_held);
+            assert_eq!(thread.queued[0].hold, Some(QueueHold::UserStopped));
+        })?;
         service.shutdown().await;
         Ok(())
     }
@@ -1575,6 +1491,16 @@ mod tests {
         })?;
         let start = DeliveryMode::Dispatch(DispatchMode::StartImmediately);
         let before = service.read(|ws| ws.sequence)?;
+        let second = service.read(|ws| ws.threads["t"].queued[1].run.id)?;
+        let edit = QueueChange::Edit {
+            text: "/compact keep the plan".into(),
+            attachments: None,
+        };
+        assert!(
+            service
+                .change_queued("t", second, edit, |_| Ok(()))
+                .is_err()
+        );
         assert!(send("/compact", start).await.is_err());
         assert!(
             service
@@ -1594,6 +1520,81 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["one", "two"]
             );
+        })?;
+        // A pre-upgrade client could already have persisted such an edit.
+        service.edit(|ws| {
+            ws.thread_mut("t")?.queued[1].run.prompt = "/compact".into();
+            Ok(())
+        })?;
+        let before = service.read(|ws| ws.sequence)?;
+        assert!(service.start_queued("t", second).is_err());
+        assert!(service.resume_queue("t", second).is_err());
+        service.read(|ws| {
+            assert_eq!(ws.sequence, before);
+            assert_eq!(ws.threads["t"].queued.len(), 2);
+            assert!(ws.threads["t"].metadata.queue_held);
+        })?;
+        service.edit(|ws| {
+            let thread = ws.thread_mut("t")?;
+            thread.queued.swap(0, 1);
+            Ok(())
+        })?;
+        let error = service
+            .resume_queue("t", second)
+            .expect_err("the head still has a sibling");
+        assert!(error.to_string().contains("before compacting"));
+        service.edit(|ws| {
+            ice_delivery::release(ws.thread_mut("t")?);
+            Ok(())
+        })?;
+        service.resume_provider_queues();
+        service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.runs.len(), 1);
+            assert_eq!(thread.queued.len(), 2);
+            assert_eq!(thread.queued[0].hold, Some(QueueHold::InvalidRequest));
+        })?;
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_the_queue_until_an_explicit_valid_request() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread { id, .. } = start_active(&service, dir.path())?;
+        let queued = service
+            .deliver("t", prompt("later"), DeliveryMode::Queue, false, |_| Ok(()))
+            .await?;
+        service.lock()?.active.remove(&id);
+        service.edit(|ws| {
+            ws.thread_mut("t")?.runs[0].finish(RunStatus::Completed, None);
+            Ok(())
+        })?;
+        service.shutdown().await;
+        drop(service);
+        let service = Orchestration::open(dir.path())?;
+        service.catalog.send_modify(|providers| {
+            providers.get_mut("codex").expect("test provider").available = true;
+        });
+        service.resume_provider_queues();
+        let before = service.read(|ws| {
+            let thread = &ws.threads["t"];
+            assert_eq!(thread.queued[0].hold, Some(QueueHold::ServerRestarted));
+            assert_eq!(thread.runs.len(), 1);
+            ws.sequence
+        })?;
+        assert!(service.resume_queue("t", Uuid::new_v4()).is_err());
+        assert_eq!(service.read(|ws| ws.sequence)?, before);
+        service.edit(|ws| {
+            ws.thread_mut("t")?.queued[0].run.options.speed = Some(ModelSpeed::Fast);
+            Ok(())
+        })?;
+        assert!(service.resume_queue("t", queued.run_id).is_err());
+        assert!(service.start_queued("t", queued.run_id).is_err());
+        service.read(|ws| {
+            assert_eq!(ws.threads["t"].queued[0].run.id, queued.run_id);
+            assert!(ws.threads["t"].metadata.queue_held);
         })?;
         service.shutdown().await;
         Ok(())

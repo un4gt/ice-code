@@ -320,6 +320,7 @@ async fn focused_editor_browses_only_its_thread_and_keeps_edited_drafts()
     };
     for prompt in ["first in queue", "last in queue"] {
         thread.queued.push(ice::orchestration::QueuedRun {
+            hold: None,
             run: Run::new(
                 model.clone(),
                 Default::default(),

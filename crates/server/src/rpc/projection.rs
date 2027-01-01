@@ -341,7 +341,7 @@ fn pending_requests(
         let capability = if message {
             json!({"type":"message"})
         } else {
-            json!({"type":"live","providerSessionId":run.id})
+            json!({"type":"live","providerSessionId":active::session_id(run.id)})
         };
         requests.push(json!({
             "id":id, "nodeId":id, "providerTurnId":run.provider_turn_id,
@@ -492,7 +492,7 @@ pub(super) fn project_thread(
             "runtimeMode":run.options.permissions, "interactionMode":run.options.interaction_mode, "error":run.error,
             "providerThreadId": run.provider_thread_id, "providerTurnId": run.provider_turn_id, "userMessageId": message_id,
             "rootNodeId": null, "activeAttemptId": null, "status": if queue_position.is_some() {json!("queued")} else {json!(run.status)},
-            "queuePosition":queue_position, "queueHeld":thread.metadata.queue_held,
+            "queuePosition":queue_position, "queueHeld":false,
             "icePendingQuestions":run.questions, "icePendingApprovals":run.approvals,
             "iceContextUsage":run.context_usage,
             "iceEditablePrompt":queue_position.is_none() && thread.can_edit_history() && run.has_editable_prompt(),
@@ -515,6 +515,10 @@ pub(super) fn project_thread(
         }
         if let Some(position) = queue_position {
             let queued = &thread.queued[position - 1];
+            projected_run["queueHeld"] = json!(queued.hold.is_some() || thread.metadata.queue_held);
+            if let Some(reason) = queued.hold {
+                projected_run["iceQueueHoldReason"] = json!(reason);
+            }
             projected_run["freshContext"] = json!(queued.fresh_context);
             if let Some(target) = run.steer_when_ready_run_id {
                 projected_run["steerWhenReadyRunId"] = json!(target);
@@ -1016,6 +1020,7 @@ mod tests {
 
     #[test]
     fn shell_reports_the_actionable_request_and_classifies_a_failed_run() -> std::io::Result<()> {
+        use crate::provider::registry;
         use ice::orchestration::{
             ApprovalKind, ApprovalPrompt, PendingApproval, PendingQuestion, RunStatus,
         };
@@ -1036,6 +1041,10 @@ mod tests {
             vec![],
         );
         run.start();
+        run.provider_thread_id = Some("native-thread".into());
+        run.provider_turn_id = Some("native-turn".into());
+        thread.native_id = run.provider_thread_id.clone();
+        thread.metadata.worktree_path = Some(std::env::temp_dir());
         let approval = Uuid::new_v4();
         let question = Uuid::new_v4();
         run.approvals.push(PendingApproval {
@@ -1062,11 +1071,20 @@ mod tests {
         let request = &thread_shell(thread, &Default::default())["pendingRuntimeRequest"];
         assert_eq!(request["kind"], "command");
         assert_eq!(request["id"], json!(approval));
-        let projection = thread_projection(thread, None, &Default::default());
+        let configs = registry::with_builtins(Default::default());
+        let catalogs = ProviderCatalogs::from([(
+            "codex".into(),
+            registry::catalog("codex", &configs["codex"]),
+        )]);
+        let projection = thread_projection(thread, None, &catalogs);
         let pending = &projection["runtimeRequests"][0];
         assert_eq!(pending["id"], request["id"]);
         assert_eq!(pending["status"], "pending");
-        assert_eq!(pending["responseCapability"]["type"], "live");
+        let session_id = &projection["providerSessions"][0]["id"];
+        assert!(session_id.is_string());
+        let live = json!({"type":"live","providerSessionId":session_id});
+        assert_eq!(pending["responseCapability"], live);
+        assert_eq!(projection["runtimeRequests"][1]["responseCapability"], live);
         let item = &projection["turnItems"][1];
         assert_eq!(item["type"], "approval_request");
         assert_eq!(item["requestId"], pending["id"]);
@@ -1113,8 +1131,8 @@ mod tests {
         assert_eq!(request["blocking"], false);
         let completed = thread_projection(thread, None, &Default::default());
         assert_eq!(
-            completed["runtimeRequests"][0]["responseCapability"]["type"],
-            "message"
+            completed["runtimeRequests"][0]["responseCapability"],
+            json!({"type":"message"})
         );
         assert_eq!(completed["turnItems"][1]["responseMode"], "message");
         thread.runs[0].status = RunStatus::Failed;
@@ -1274,6 +1292,7 @@ mod tests {
         thread.native_id = run.provider_thread_id.clone();
         thread.runs.push(run);
         thread.queued.push(QueuedRun {
+            hold: None,
             run: Run::new(
                 model,
                 Default::default(),
@@ -1525,6 +1544,7 @@ mod tests {
         );
         let completion_id = format!("ice-task-completion:{task_id}");
         ws.thread_mut("parent")?.queued.push(QueuedRun {
+            hold: None,
             run: Run::new(
                 model,
                 Default::default(),

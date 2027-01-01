@@ -4,6 +4,10 @@ use ice::provider::ProviderDriver;
 
 use super::*;
 
+pub(super) fn session_id(run_id: Uuid) -> String {
+    format!("session:{run_id}")
+}
+
 pub(super) fn project(
     projection: &mut Value,
     thread: &Thread,
@@ -63,7 +67,7 @@ pub(super) fn project(
     }) else {
         return;
     };
-    let session = format!("session:{}", run.id);
+    let session = session_id(run.id);
     let attempt = format!("attempt:{}", run.id);
     let ordinal = projected["ordinal"].clone();
     projected["activeAttemptId"] = json!(attempt);
@@ -103,6 +107,7 @@ fn capabilities(driver: ProviderDriver, instance: &str) -> Value {
     // Other instances can still fork through the environment's portable handoff.
     let native_fork = codex && instance == crate::orchestration::CODEX_INSTANCE;
     let steer = driver.supports_steer();
+    let interactions = driver.interaction_capabilities();
     json!({
         "sessions": {
             "supportsMultipleProviderThreadsPerSession":false, "supportsModelSwitchInSession":codex,
@@ -129,14 +134,15 @@ fn capabilities(driver: ProviderDriver, instance: &str) -> Value {
             "emitsToolOutput":true, "supportsMcpTools":codex, "supportsDynamicToolCallbacks":false
         },
         "approvals": {
-            "supportsCommandApproval":codex, "supportsFileReadApproval":false,
-            "supportsFileChangeApproval":codex, "supportsApplyPatchApproval":codex,
+            "supportsCommandApproval":interactions.command_approval, "supportsFileReadApproval":false,
+            "supportsFileChangeApproval":interactions.file_change_approval,
+            "supportsApplyPatchApproval":interactions.apply_patch_approval,
             "approvalsHaveNativeRequestIds":true, "approvalCallbacksAreLiveOnly":true,
             "approvalsCanOriginateFromSubagents":false
         },
         "planning": {
             "emitsPlanUpdated":codex, "emitsTodoList":false, "emitsProposedPlan":false,
-            "supportsStructuredQuestions":codex, "planDeltasHaveItemIds":false
+            "supportsStructuredQuestions":interactions.structured_questions, "planDeltasHaveItemIds":false
         },
         "subagents": {
             "supportsSubagents":codex, "exposesSubagentThreadIds":codex, "emitsSubagentLifecycle":codex,
@@ -157,4 +163,33 @@ fn capabilities(driver: ProviderDriver, instance: &str) -> Value {
         },
         "runtimePolicy":{"enforcement":if driver == ProviderDriver::Pi { "client-boundary" } else { "native" }}
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_and_question_flags_follow_the_driver_even_for_custom_instances() {
+        use ProviderDriver::*;
+
+        for (driver, patch, questions) in [
+            (Codex, true, true),
+            (Claude, false, true),
+            (Pi, false, true),
+            (OpenCode, false, true),
+            (Antigravity, false, true),
+            (Acp, false, false),
+        ] {
+            let flags = capabilities(driver, "custom-instance");
+            let approvals = &flags["approvals"];
+            assert_eq!(approvals["supportsCommandApproval"], true, "{driver:?}");
+            assert_eq!(approvals["supportsFileChangeApproval"], true, "{driver:?}");
+            assert_eq!(approvals["supportsApplyPatchApproval"], patch, "{driver:?}");
+            assert_eq!(
+                flags["planning"]["supportsStructuredQuestions"], questions,
+                "{driver:?}"
+            );
+        }
+    }
 }

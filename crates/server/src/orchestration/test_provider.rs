@@ -7,6 +7,7 @@ pub(super) struct TestProvider {
     pub(super) reject: bool,
     pub(super) received: Vec<String>,
     pub(super) events: std::collections::VecDeque<ProviderEvent>,
+    pub(super) incoming: Option<mpsc::UnboundedReceiver<ProviderEvent>>,
 }
 
 impl Provider for TestProvider {
@@ -42,9 +43,10 @@ impl Provider for TestProvider {
     fn respond_to_approval<'a>(
         &'a mut self,
         _: &'a RequestId,
-        _: bool,
+        approved: bool,
     ) -> BoxFuture<'a, io::Result<()>> {
-        unreachable!()
+        self.received.push(format!("approved={approved}"));
+        Box::pin(async { Ok(()) })
     }
     fn answer_questions<'a>(
         &'a mut self,
@@ -55,6 +57,12 @@ impl Provider for TestProvider {
     }
     fn next_event(&mut self) -> BoxFuture<'_, io::Result<ProviderEvent>> {
         Box::pin(async {
+            if let Some(incoming) = &mut self.incoming {
+                return incoming
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("provider closed"));
+            }
             self.events
                 .pop_front()
                 .ok_or_else(|| io::Error::other("unexpected provider read"))

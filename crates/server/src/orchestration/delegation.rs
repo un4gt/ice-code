@@ -237,12 +237,13 @@ pub(super) fn hold_thread_and_children(workspace: &mut Workspace, id: &str) -> V
     let mut threads = vec![id.to_owned()];
     while let Some(id) = threads.pop() {
         if let Ok(thread) = workspace.thread_mut(&id) {
-            thread.metadata.queue_held = true;
+            ice_delivery::hold(thread, ice::orchestration::QueueHold::UserStopped);
             for link in &mut thread.metadata.pull_requests {
                 link["watching"] = json!(false);
                 link["watchStartedAt"] = serde_json::Value::Null;
             }
-            if let Some(run) = thread.runs.last().filter(|run| run.status.is_active()) {
+            if let Some(run) = thread.runs.last_mut().filter(|run| run.status.is_active()) {
+                run.stop_requested = true;
                 stop.push((id.clone(), run.id));
             }
         }

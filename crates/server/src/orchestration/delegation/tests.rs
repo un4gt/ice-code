@@ -30,6 +30,7 @@ fn prepare(service: &Arc<Orchestration>, dir: &Path) -> io::Result<Fixture> {
         parent.runs[0].provider_turn_id = Some("turn".into());
         let origin = parent.runs[0].id;
         parent.queued.push(QueuedRun {
+            hold: None,
             run: Run::new(
                 model.clone(),
                 Default::default(),
@@ -89,6 +90,76 @@ fn finish(service: &Arc<Orchestration>, id: Uuid) -> io::Result<()> {
     })?;
     let store = service.lock()?;
     service.deliver_completed_tasks(&store);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sole_completion_waits_for_approval_and_reaches_the_same_turn_once() -> io::Result<()> {
+    use ice::orchestration::{ApprovalKind, ApprovalPrompt};
+
+    let dir = tempfile::tempdir()?;
+    let service = Orchestration::open(dir.path())?;
+    let Fixture {
+        origin,
+        tasks,
+        mut stopped,
+        mut commands,
+    } = prepare(&service, dir.path())?;
+    let job = service.read(|ws| Job::new(ws, &ws.threads["t"], &ws.threads["t"].runs[0]))?;
+    let turn = Turn {
+        thread_id: "t".into(),
+        turn_id: "turn".into(),
+    };
+    let (events, incoming) = mpsc::unbounded_channel();
+    let mut provider = TestProvider {
+        incoming: Some(incoming),
+        ..Default::default()
+    };
+    events
+        .send(ProviderEvent::ApprovalRequested {
+            turn: turn.clone(),
+            id: RequestId::Number(1),
+            prompt: ApprovalPrompt {
+                kind: ApprovalKind::Command,
+                detail: Some("git status".into()),
+                directory: None,
+                reason: None,
+                can_approve: true,
+            },
+        })
+        .map_err(io::Error::other)?;
+    {
+        let mut worker = Box::pin(service.observe_turn(
+            &mut provider,
+            turn.clone(),
+            &job,
+            &mut stopped,
+            &mut commands,
+        ));
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let approval = service.read(|ws| ws.threads["t"].runs[0].approvals[0].id)?;
+        finish(&service, tasks[0])?;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(!service.read(|ws| ws.delegated_tasks[&tasks[0]].delivered)?);
+        service.respond_to_approval("t", origin, approval, true)?;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(service.read(|ws| ws.delegated_tasks[&tasks[0]].delivered)?);
+        events
+            .send(ProviderEvent::ApprovalResolved(RequestId::Number(1)))
+            .map_err(io::Error::other)?;
+        events
+            .send(ProviderEvent::TurnFinished {
+                turn,
+                status: TurnStatus::Completed,
+            })
+            .map_err(io::Error::other)?;
+        assert_eq!(worker.await?, TurnStatus::Completed);
+    }
+    assert_eq!(provider.received.len(), 2);
+    assert_eq!(provider.received[0], "approved=true");
+    assert!(provider.received[1].contains(&format!("result for {}", tasks[0])));
+    service.lock()?.active.remove(&origin);
+    service.shutdown().await;
     Ok(())
 }
 
@@ -191,6 +262,7 @@ async fn delegated_results_never_restart_a_completed_parent_including_on_upgrade
                 vec![],
             );
             parent.queued.push(QueuedRun {
+                hold: None,
                 run,
                 fresh_context: false,
             });

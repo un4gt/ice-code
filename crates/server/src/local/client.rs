@@ -56,6 +56,11 @@ impl ChatService for Session {
         Ok(())
     }
 
+    async fn resume_queue(&self, thread_id: &str, expected_first: Uuid) -> io::Result<()> {
+        self.0.resume_queue(thread_id, expected_first)?;
+        Ok(())
+    }
+
     fn update_queued(&self, thread_id: &str, queued: Uuid, update: QueueUpdate) -> io::Result<()> {
         let QueueUpdate::Edit {
             text,

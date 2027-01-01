@@ -118,6 +118,7 @@ async fn remote_queue_reuses_uploaded_files_and_rejects_read_only_cancellation()
     );
     let id = run.id;
     thread.queued.push(QueuedRun {
+        hold: None,
         run,
         fresh_context: false,
     });
@@ -134,6 +135,15 @@ async fn remote_queue_reuses_uploaded_files_and_rejects_read_only_cancellation()
     let remote = Remote::pair(link.url(sharing.local_address())).await?;
     let read_link = sharing.create("Viewer", &["orchestration:read".into()])?;
     let viewer = Remote::pair(read_link.url(sharing.local_address())).await?;
+    assert!(viewer.resume_queue("t", id).await.is_err());
+    let stale = remote
+        .resume_queue("t", uuid::Uuid::new_v4())
+        .await
+        .expect_err("resume must match the observed queue head");
+    assert!(
+        stale.to_string().contains("The paused queue changed"),
+        "{stale}"
+    );
     assert!(
         viewer
             .update_queued("t", id, QueueUpdate::Cancel)
@@ -178,6 +188,11 @@ async fn remote_queue_reuses_uploaded_files_and_rejects_read_only_cancellation()
         .await?
         .ok_or("missing remote thread")??;
     let retained = &projected.queued[0].run.attachments;
+    assert!(projected.metadata.queue_held);
+    assert_eq!(
+        projected.queued[0].hold,
+        Some(ice::orchestration::QueueHold::UserStopped)
+    );
     assert_eq!(projected.queued[0].run.prompt, prompt);
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].name, "note.txt");

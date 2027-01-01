@@ -4,6 +4,7 @@ exclude = ["vendor/iced_graphics", "vendor/iced_renderer", "vendor/cryoglyph", "
 members = [
     "crates/cli",
     "crates/core",
+    "crates/delivery",
     "crates/desktop",
     "crates/desktop-app",
     "crates/desktop-client",
@@ -55,6 +56,7 @@ version = "0.8.5"
 edition = "2024"
 
 [workspace.dependencies]
+ice-delivery = { path = "crates/delivery" }
 ice-session = { path = "crates/session" }
 ice-ssh = { path = "crates/ssh" }
 iced-virtual-list = { path = "crates/iced-virtual-list" }
