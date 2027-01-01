@@ -13,7 +13,43 @@ use tokio::time::sleep;
 
 use crate::{ServerState, auth};
 
-pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = ice::client::MAX_RPC_MESSAGE_BYTES;
+// Control characters can expand to six bytes in JSON. The workspace independently
+// checks the size of the resulting UTF-8 file before committing.
+pub(crate) const FILE_SAVE_BYTES: usize =
+    6 * ice_workspace::files::PREVIEW_LIMIT + MAX_MESSAGE_BYTES;
+
+pub(super) async fn save_file(
+    request: HttpRequest,
+    body: web::Json<Value>,
+    state: web::Data<ServerState>,
+) -> Result<HttpResponse, Error> {
+    let Some(client) = state.auth.session(&request)? else {
+        return Ok(auth::unauthorized("missing_credential"));
+    };
+    for scope in ["filesystem:read", "filesystem:write"] {
+        if !client.allows(scope) {
+            return Ok(HttpResponse::Forbidden()
+                .json(json!({"error":format!("Permission required: {scope}")})));
+        }
+    }
+    if !request
+        .headers()
+        .get("x-t3-orchestration-protocol")
+        .is_some_and(|v| v == "2")
+    {
+        return Ok(HttpResponse::BadRequest()
+            .json(json!({"error":"Orchestration protocol version 2 is required."})));
+    }
+    match commands::workspace_files(&state, "workspace.saveFile", body.into_inner(), true).await {
+        Ok(result) => Ok(HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .json(result)),
+        Err(error) => {
+            Ok(HttpResponse::UnprocessableEntity().json(json!({"error":error.to_string()})))
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

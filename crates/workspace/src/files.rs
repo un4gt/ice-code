@@ -9,6 +9,9 @@ use ice::editors::Editor;
 
 mod path;
 mod save;
+mod window;
+pub use save::TextEdit;
+pub use window::{LineWindow, WindowRequest};
 
 pub const PREVIEW_LIMIT: usize = 1024 * 1024;
 

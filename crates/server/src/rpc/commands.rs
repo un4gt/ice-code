@@ -68,6 +68,9 @@ struct WorkspacePath {
     path: PathBuf,
     expected_revision: Option<String>,
     text: Option<String>,
+    edit: Option<ice_workspace::files::TextEdit>,
+    window: Option<ice_workspace::files::WindowRequest>,
+    expected_window: Option<String>,
 }
 
 pub(super) async fn workspace_files(
@@ -82,6 +85,9 @@ pub(super) async fn workspace_files(
         path,
         expected_revision,
         text,
+        edit,
+        window,
+        expected_window,
     } = decode(payload)?;
     let root = state
         .orchestration
@@ -109,18 +115,36 @@ pub(super) async fn workspace_files(
                     "Permission required: filesystem:write",
                 ));
             }
-            let revision = files.save_text(
-                &path,
-                &expected_revision.ok_or_else(|| missing("File revision"))?,
-                &text.ok_or_else(|| missing("File contents"))?,
-            )?;
+            let expected = expected_revision.ok_or_else(|| missing("File revision"))?;
+            let revision = match (text, edit) {
+                (Some(text), None) => files.save_text(&path, &expected, &text)?,
+                (None, Some(edit)) => files.save_edit(&path, &expected, &edit)?,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Expected exactly one file text or edit",
+                    ));
+                }
+            };
             Ok(json!({ "revision": revision }))
         } else {
-            let mut preview = files.preview(&path)?;
+            let (mut preview, mut window) = if window.is_some() || expected_window.is_some() {
+                files.preview_window(&path, window, expected_window.as_deref())?
+            } else {
+                (files.preview(&path)?, None)
+            };
             if !can_write {
                 preview.revision = None;
+                if let Some(window) = window.as_mut() {
+                    window.editable = false;
+                }
             }
-            serde_json::to_value(preview).map_err(io::Error::other)
+            let mut result = serde_json::to_value(preview).map_err(io::Error::other)?;
+            result["supportsEdits"] = true.into();
+            if let Some(window) = window {
+                result["window"] = json!(window);
+            }
+            Ok(result)
         }
     })
     .await

@@ -10,16 +10,77 @@ pub(super) fn revision(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+/// Half-open UTF-8 byte range in the exact (including BOM and CRLF) base revision.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    pub start: usize,
+    pub end: usize,
+    pub insert: String,
+}
+
+impl TextEdit {
+    pub fn between(before: &str, after: &str) -> Self {
+        let prefix = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let start = before.floor_char_boundary(prefix);
+        let suffix = before[start..]
+            .bytes()
+            .rev()
+            .zip(after[start..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = before.ceil_char_boundary(before.len() - suffix);
+        let inserted_end = after.len() - (before.len() - end);
+        Self {
+            start,
+            end,
+            insert: after[start..inserted_end].to_owned(),
+        }
+    }
+
+    fn apply(&self, mut base: String) -> io::Result<String> {
+        if base.get(self.start..self.end).is_none()
+            || self.insert.len() > PREVIEW_LIMIT
+            || base.len() - (self.end - self.start) + self.insert.len() > PREVIEW_LIMIT
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid file edit range or size",
+            ));
+        }
+        base.replace_range(self.start..self.end, &self.insert);
+        Ok(base)
+    }
+}
+
 impl WorkspaceFiles {
     /// Replace one existing, complete UTF-8 file, never a link or an incomplete preview.
     pub fn save_text(&self, relative: &Path, expected: &str, text: &str) -> io::Result<String> {
+        self.replace_text(relative, expected, |_| Ok(std::borrow::Cow::Borrowed(text)))
+    }
+
+    pub fn save_edit(
+        &self,
+        relative: &Path,
+        expected: &str,
+        edit: &TextEdit,
+    ) -> io::Result<String> {
+        self.replace_text(relative, expected, |base| {
+            edit.apply(base).map(std::borrow::Cow::Owned)
+        })
+    }
+
+    fn replace_text<'a>(
+        &self,
+        relative: &Path,
+        expected: &str,
+        apply: impl FnOnce(String) -> io::Result<std::borrow::Cow<'a, str>>,
+    ) -> io::Result<String> {
         validate(relative, Kind::File)?;
-        if text.len() > PREVIEW_LIMIT || text.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Expected UTF-8 text up to 1 MiB without NUL bytes",
-            ));
-        }
         let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -40,6 +101,16 @@ impl WorkspaceFiles {
                     "File changed on disk or is read-only. Copy your changes before reloading.",
                 ));
             }
+            let base = current
+                .text
+                .ok_or_else(|| io::Error::other("Missing file text"))?;
+            let text = apply(base)?;
+            if text.len() > PREVIEW_LIMIT || text.contains('\0') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected UTF-8 text up to 1 MiB without NUL bytes",
+                ));
+            }
             let mut staged = tempfile::NamedTempFile::new_in(directory)?;
             staged.write_all(text.as_bytes())?;
             staged.as_file().set_permissions(permissions)?;
@@ -53,7 +124,7 @@ impl WorkspaceFiles {
             staged
                 .persist(directory.join(name))
                 .map_err(|error| error.error)?;
-            Ok(revision(text))
+            Ok(revision(&text))
         })
     }
 }
@@ -62,6 +133,30 @@ impl WorkspaceFiles {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn edits_respect_utf8_and_exact_disk_bytes() -> io::Result<()> {
+        for (old, new) in [
+            ("\u{feff}你\r\n末尾", "\u{feff}好\r\n末尾"),
+            ("x😀y", "x😁y"),
+            ("É", "ĉ"),
+            ("", "new"),
+            ("delete", ""),
+            ("unchanged", "unchanged"),
+        ] {
+            let edit = TextEdit::between(old, new);
+            assert_eq!(edit.apply(old.into())?, new);
+        }
+        for (start, end) in [(1, 2), (3, 0), (0, usize::MAX)] {
+            let edit = TextEdit {
+                start,
+                end,
+                insert: String::new(),
+            };
+            assert!(edit.apply("你".into()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn saves_only_the_complete_current_revision_in_this_checkout() -> io::Result<()> {

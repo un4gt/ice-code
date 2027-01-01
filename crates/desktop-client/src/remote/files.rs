@@ -5,6 +5,41 @@ use serde_json::json;
 use super::Remote;
 
 impl Remote {
+    pub(super) async fn save_large_file(&self, body: Vec<u8>) -> io::Result<serde_json::Value> {
+        use ice::http::{Method, header};
+
+        self.ensure_online()?;
+        let url = self
+            .origin
+            .join("/api/orchestration/workspace/save")
+            .map_err(io::Error::other)?;
+        let response = self
+            .http(Duration::from_secs(60))?
+            .request(Method::POST, url)
+            .header(header::COOKIE, self.cookie.as_ref())
+            .header("x-t3-orchestration-protocol", "2")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status();
+        if matches!(status.as_u16(), 404 | 405) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Update the remote ICE Code server to save large files. Your changes are still open.",
+            ));
+        }
+        let bytes = self.download_bytes(response, 8192).await?;
+        if !status.is_success() {
+            let message = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("File save failed (HTTP {status})"));
+            return Err(io::Error::other(message));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub async fn current_branch(&self, checkout: &std::path::Path) -> io::Result<Option<String>> {
         // The refs API orders the current local branch first. A detached
         // checkout can still return a row, so always check its current flag.

@@ -396,6 +396,11 @@ pub(crate) fn routes(config: &mut web::ServiceConfig) {
     auth::access::routes(config);
     crate::mcp::shared::configure(config);
     config.service(
+        web::resource("/api/orchestration/workspace/save")
+            .app_data(web::JsonConfig::default().limit(rpc::FILE_SAVE_BYTES))
+            .route(web::post().to(rpc::save_file)),
+    );
+    config.service(
         web::resource("/api/orchestration/session-migrations")
             .app_data(
                 web::JsonConfig::default().limit(crate::agent_sessions::MIGRATION_REQUEST_BYTES),

@@ -420,6 +420,13 @@ impl Remote {
     }
 
     pub async fn request(&self, method: &str, payload: Value) -> io::Result<Value> {
+        if method == "workspace.saveFile" {
+            let bytes = serde_json::to_vec(&payload)?;
+            // Reserve space for the fixed RPC envelope, including the method and request ID.
+            if bytes.len() + 128 > ice::client::MAX_RPC_MESSAGE_BYTES {
+                return self.save_large_file(bytes).await;
+            }
+        }
         let mut socket = self.socket().await?;
         let limit = if method == "server.antigravityAction" {
             900

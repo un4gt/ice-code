@@ -501,10 +501,16 @@ async fn forward(
     mut body: actix_web::dev::Payload,
     session: &Session,
 ) -> actix_web::Result<HttpResponse> {
-    let migration = request.path() == "/api/orchestration/session-migrations";
+    let json_limit = match request.path() {
+        "/api/orchestration/session-migrations" => {
+            Some(crate::agent_sessions::MIGRATION_REQUEST_BYTES)
+        }
+        "/api/orchestration/workspace/save" => Some(crate::rpc::FILE_SAVE_BYTES),
+        _ => None,
+    };
     let method = match request.method().as_str() {
         "GET" => http::Method::GET,
-        "POST" if migration || request.path() == "/api/orchestration/attachments" => {
+        "POST" if json_limit.is_some() || request.path() == "/api/orchestration/attachments" => {
             http::Method::POST
         }
         _ => return Ok(HttpResponse::MethodNotAllowed().finish()),
@@ -532,7 +538,7 @@ async fn forward(
         outbound = outbound.header("x-t3-orchestration-protocol", version);
     }
     if upload {
-        let limit = if migration {
+        let limit = if let Some(limit) = json_limit {
             let json = request
                 .headers()
                 .get("content-type")
@@ -543,7 +549,7 @@ async fn forward(
                 return Ok(HttpResponse::UnsupportedMediaType().finish());
             }
             outbound = outbound.header(http::header::CONTENT_TYPE, "application/json");
-            crate::agent_sessions::MIGRATION_REQUEST_BYTES as u64
+            limit as u64
         } else {
             crate::local::MAX_ATTACHMENT_BYTES
         };

@@ -18,6 +18,7 @@ pub use sessions::{
 };
 
 pub const MAX_ATTACHMENTS: usize = 8;
+pub const MAX_RPC_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_ATTACHMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn valid_attachment_name(name: &str) -> bool {
