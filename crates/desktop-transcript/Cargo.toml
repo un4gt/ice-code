@@ -17,6 +17,7 @@ ice-ui = { path = "../ui" }
 ice-workspace = { path = "../workspace" }
 iced = { workspace = true, features = ["tokio", "advanced-shaping", "markdown", "image"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+linkify = "0.12"
 merman = { version = "=0.12.5", default-features = false, features = [
     "all-diagrams",
     "svg",

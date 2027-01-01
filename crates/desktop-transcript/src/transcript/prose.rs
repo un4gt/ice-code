@@ -13,6 +13,7 @@ use iced::{
     Center, Color, Fill, Font, Pixels, border,
     widget::{Space, column, container, markdown, rich_text, row, text, text::Wrapping, tooltip},
 };
+use linkify::{LinkFinder, LinkKind};
 use shadcn_iced::{font, icon::lucide, primitive::Pressable, tokens};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -100,6 +101,9 @@ fn refine_and_merge_spans(
             merged.push(span);
         }
     }
+    // Markdown can split a URL at punctuation. Detect links after merging
+    // same-style text, before the CJK fallback splits it by script.
+    let merged = link_plain_web_urls(merged, style.link_color);
     if !merged.iter().any(needs_upright_fallback) {
         return Arc::from(merged);
     }
@@ -136,6 +140,58 @@ fn refine_and_merge_spans(
         push_run(&text[start..], upright);
     }
     Arc::from(result)
+}
+
+fn link_plain_web_urls(
+    spans: Vec<text::Span<'static, String>>,
+    color: Color,
+) -> Vec<text::Span<'static, String>> {
+    let candidate = |span: &text::Span<'_, String>| {
+        span.link.is_none() && span.highlight.is_none() && span.text.contains("://")
+    };
+    if !spans.iter().any(candidate) {
+        return spans;
+    }
+
+    let mut finder = LinkFinder::new();
+    finder.kinds(&[LinkKind::Url]);
+    let mut result = Vec::with_capacity(spans.len() + 2);
+    for mut span in spans {
+        if !candidate(&span) {
+            result.push(span);
+            continue;
+        }
+        let text = std::mem::take(&mut span.text);
+        let fragment = |value: &str| {
+            let mut piece = span.clone();
+            piece.text = value.to_owned().into();
+            piece
+        };
+        // Linkify accepts Unicode paths, including adjacent CJK punctuation.
+        // Bound the search without stripping punctuation from the visible text.
+        let delimiter = |c: char| "。，、；：！？（）【】《》「」『』“”‘’".contains(c);
+        let mut offset = 0;
+        let mut copied = 0;
+        for part in text.split_inclusive(delimiter) {
+            for link in finder.links(part.trim_end_matches(delimiter)) {
+                let url = link.as_str();
+                if !inline_web_url(url) {
+                    continue;
+                }
+                let start = offset + link.start();
+                if copied < start {
+                    result.push(fragment(&text[copied..start]));
+                }
+                result.push(fragment(url).link(url.to_owned()).color(color));
+                copied = offset + link.end();
+            }
+            offset += part.len();
+        }
+        if copied < text.len() {
+            result.push(fragment(&text[copied..]));
+        }
+    }
+    result
 }
 
 fn inline_web_url(value: &str) -> bool {
@@ -1147,6 +1203,44 @@ mod tests {
             inline_code_font: font::mono(),
             code_block_font: font::mono(),
             link_color: colors.accent,
+        }
+    }
+
+    #[test]
+    fn plain_web_addresses_are_links_without_changing_the_surrounding_text() {
+        let style = prose_style();
+        for (source, expected) in [
+            ("👉 http://127.0.0.1:4321/", vec!["http://127.0.0.1:4321/"]),
+            (
+                "访问（http://localhost:3000/），或 https://example.org/文档?a=1&b=2#标题。接着看",
+                vec![
+                    "http://localhost:3000/",
+                    "https://example.org/文档?a=1&b=2#标题",
+                ],
+            ),
+            (
+                "(https://example.org/a_(b)) and http://[::1]:4321/.",
+                vec!["https://example.org/a_(b)", "http://[::1]:4321/"],
+            ),
+            ("file:///path ssh://host http:// https:///bad", vec![]),
+        ] {
+            let doc = math::Document::parse(source);
+            let [markdown::Item::Paragraph(text)] = doc.content.items() else {
+                panic!("expected a paragraph");
+            };
+            let spans =
+                refine_and_merge_spans(&text.spans(style), 14.0, &style, Font::DEFAULT, true);
+            let visible: String = spans.iter().map(|span| span.text.as_ref()).collect();
+            assert_eq!(visible, source);
+            let mut links = Vec::new();
+            for span in spans.iter() {
+                if let Some(url) = span.link.as_deref() {
+                    assert_eq!(span.text.as_ref(), url);
+                    assert_eq!(span.color, Some(style.link_color));
+                    links.push(url);
+                }
+            }
+            assert_eq!(links, expected, "{source}");
         }
     }
 
