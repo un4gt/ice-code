@@ -541,6 +541,53 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn paired_device_names_distinguish_clients_without_overriding_link_labels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let session = Session::open(home.path())?;
+        let sharing = Sharing::start(&session, home.path())?;
+        let address = sharing.local_address();
+        let http = Client::new(Options {
+            timeout: Some(Duration::from_secs(5)),
+            ..Options::default()
+        })?;
+        for (label, device, expected) in [
+            ("", Some("  工作手机  "), "工作手机 · ICE Code Mobile"),
+            ("  ", Some("Tablet-2"), "Tablet-2 · ICE Code Mobile"),
+            ("客厅平板", Some("Tablet-2"), "客厅平板"),
+            ("", None, "ICE Code Mobile"),
+            ("", Some("  "), "ICE Code Mobile"),
+            ("", Some("伪造\n第二行"), "ICE Code Mobile"),
+        ] {
+            let link = sharing.create(label, &["orchestration:read".into()])?;
+            let url = link.url(address);
+            let (_, token) = url.split_once("#token=").ok_or("missing pairing token")?;
+            let mut body = serde_json::json!({"credential": token});
+            if let Some(device) = device {
+                body["deviceName"] = device.into();
+            }
+            http.request(
+                Method::POST,
+                format!("http://{address}/api/auth/browser-session"),
+            )
+            .header("User-Agent", "ICE Code Mobile")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+            let client = sharing
+                .clients()?
+                .into_iter()
+                .find(|client| client.id == link.id)
+                .ok_or("missing paired client")?;
+            assert_eq!(client.label, expected);
+            assert_eq!(client.peer, "127.0.0.1");
+            assert!(!client.pending);
+        }
+        Ok(())
+    }
+
+    #[actix_web::test]
     async fn scoped_usage_keeps_the_browser_on_its_current_environment()
     -> Result<(), Box<dyn std::error::Error>> {
         use serde_json::json;

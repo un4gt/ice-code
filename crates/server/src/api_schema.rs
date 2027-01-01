@@ -875,7 +875,14 @@ fn schemas(scopes: &[&str]) -> Value {
         json!({
             "type": "object",
             "required": ["credential"],
-            "properties": { "credential": { "type": "string", "format": "uuid" } }
+            "properties": {
+                "credential": { "type": "string", "format": "uuid" },
+                "deviceName": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Optional client-reported device name for the authorized clients list. Used only when the link has no label. It is not a verified identity."
+                }
+            }
         }),
     );
     map.insert(

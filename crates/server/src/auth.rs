@@ -233,6 +233,7 @@ impl BrowserAuth {
         selected: Option<Uuid>,
         lifetime: SessionLifetime,
     ) -> io::Result<Client> {
+        let label = label.trim();
         if scopes.is_empty()
             || scopes
                 .iter()
@@ -383,8 +384,27 @@ impl BrowserAuth {
     }
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct BrowserSessionRequest {
     credential: String,
+    device_name: Option<String>,
+}
+
+impl BrowserSessionRequest {
+    // This is untrusted display text. redeem preserves the link owner's label.
+    fn fallback_label(&self, agent: &str) -> String {
+        let name = self.device_name.as_deref().map(str::trim).filter(|name| {
+            !name.is_empty()
+                && name.chars().count() <= 80
+                && !name.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+        });
+        match name {
+            Some(name) => format!("{name} · {agent}").chars().take(120).collect(),
+            None => agent.chars().take(120).collect(),
+        }
+    }
 }
 
 pub(super) async fn session_state(
@@ -418,7 +438,7 @@ pub(super) async fn exchange(
         .get(header::USER_AGENT)
         .and_then(|s| s.to_str().ok())
         .unwrap_or("Desktop client");
-    let label = agent.chars().take(120).collect::<String>();
+    let label = input.fallback_label(agent);
     let Some((bearer, client, lifetime)) = state
         .auth
         .redeem(token, &peer, &label)
