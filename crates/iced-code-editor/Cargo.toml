@@ -1,0 +1,10 @@
+[package]
+name = "iced-code-editor"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+iced = { workspace = true, features = ["tokio"] }
+iced_graphics = "=0.14.0"
+unicode-segmentation = "1"

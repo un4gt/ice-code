@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+iced-code-editor.workspace = true
 iced-virtual-list.workspace = true
 ice = { path = "../core" }
 ice-desktop-client = { path = "../desktop-client" }

@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 mod editing;
 mod gutter;
+mod paging;
+#[cfg(test)]
+mod remote_tests;
 
 use crate::{
     i18n, scrolling,
@@ -41,6 +44,7 @@ pub enum Message {
     AddToChat(PathBuf),
     Comment(u64),
     Copy,
+    CopyLoaded(u64, Result<String, String>),
     Browse,
     ToggleExplorer,
     ResizeExplorer(u16),
@@ -48,6 +52,7 @@ pub enum Message {
     OpenInEditor(&'static str),
     DirectoryLoaded(PathBuf, u64, Result<Vec<Entry>, String>),
     PreviewLoaded(u64, Result<PreparedPreview, String>),
+    WindowLoaded(u64, u64, Result<PreparedPreview, String>),
     Reloaded(u64, u64, Result<PreparedPreview, String>),
     EditorAction(u64, text_editor::Action),
     Save(u64),
@@ -80,6 +85,9 @@ struct Selection {
 #[derive(Clone, Debug)]
 pub struct PreparedPreview {
     file: Preview,
+    supports_edits: bool,
+    window: Option<ice_workspace::files::LineWindow>,
+    view: iced_code_editor::View,
     shortened_text: Option<String>,
     highlighting: Option<syntax::Highlighting>,
 }
@@ -89,6 +97,9 @@ impl PreparedPreview {
         let Some(text) = file.text.as_deref() else {
             return Self {
                 file,
+                supports_edits: false,
+                window: None,
+                view: Default::default(),
                 shortened_text: None,
                 highlighting: None,
             };
@@ -107,19 +118,32 @@ impl PreparedPreview {
         );
         Self {
             file,
+            supports_edits: false,
+            window: None,
+            view: Default::default(),
             shortened_text,
             highlighting,
         }
     }
 
     fn editor(&self) -> Option<text_editor::Content> {
+        self.editor_at(None)
+    }
+
+    fn editor_at(
+        &self,
+        restore: Option<iced_code_editor::Visible>,
+    ) -> Option<text_editor::Content> {
         let source = self
             .shortened_text
             .as_deref()
             .or(self.file.text.as_deref())?;
-        Some(text_editor::Content::with_text(
-            source.strip_prefix('\u{feff}').unwrap_or(source),
-        ))
+        let source = if self.offset() == 0 {
+            source.strip_prefix('\u{feff}').unwrap_or(source)
+        } else {
+            source
+        };
+        Some(self.view.load(source, restore))
     }
 }
 
@@ -212,7 +236,7 @@ impl Panel {
         if !self.directories.contains_key(Path::new("")) {
             return self.open_file(session, project_id, path);
         }
-        self.select(session, project_id, path)
+        self.select(session, project_id, path, None)
     }
 
     pub fn close_file(&mut self, path: &Path) {
@@ -246,8 +270,13 @@ impl Panel {
         self.set_scope(session, project_id);
         if let Some(selection) = self.selection.as_mut().filter(|s| s.path == path)
             && (target.is_some() || selection.modified())
+            && (selection.modified() || selection.contains_target(target))
         {
             selection.editing.target = target;
+            if !selection.editing.deferred.is_empty() {
+                return Task::none();
+            }
+            selection.editing.page_request = None;
             selection.jump();
             return Task::none();
         }
@@ -265,7 +294,7 @@ impl Panel {
         // A file coming from Diff may have been created since the last listing.
         self.directories.clear();
         let listing = self.load_directory(session, project_id, PathBuf::new());
-        let load = self.select(session, project_id, path);
+        let load = self.select(session, project_id, path, target);
         if let Some(selection) = self.selection.as_mut() {
             selection.editing.target = target;
             selection.jump();
@@ -337,7 +366,7 @@ impl Panel {
                     .selection
                     .as_ref()
                     .map(|selection| selection.path.clone())
-                    .map(|path| self.select(session, project_id, path))
+                    .map(|path| self.select(session, project_id, path, None))
                     .unwrap_or_else(Task::none);
                 return Task::batch([directory, preview, self.discover_editors()]);
             }
@@ -388,8 +417,14 @@ impl Panel {
                     selection.jump();
                 }
             }
+            Message::WindowLoaded(request, sequence, result) => {
+                return self.finish_window(request, sequence, result, session, project_id);
+            }
             Message::EditorAction(request, _) | Message::History(request, _) => {
                 if let Some(selection) = self.selection.as_mut().filter(|s| s.request == request) {
+                    if selection.partial() && !selection.editing.detached {
+                        return self.window_action(message, session, project_id);
+                    }
                     return selection.apply(message);
                 }
             }
@@ -403,7 +438,15 @@ impl Panel {
                     selection.highlighted(generation, result);
                 }
             }
-            Message::Save(request) => return self.save(request, session, project_id, false),
+            Message::Save(request) => {
+                if let Some(selected) = self.selection_for(request)
+                    && !selected.editing.deferred.is_empty()
+                {
+                    selected.editing.deferred.push(Message::Save(request));
+                    return Task::none();
+                }
+                return self.save(request, session, project_id, false);
+            }
             Message::Overwrite(request) => return self.save(request, session, project_id, true),
             Message::Conflict(request, disk) => {
                 if let Some(selection) = self.selection_for(request)
@@ -466,15 +509,21 @@ impl Panel {
                         if let Some(selection) = self.selection.as_mut() {
                             selection.editing.reloading = Some(reload);
                         }
-                        return self.load_preview(session, project_id, path, move |result| {
-                            Message::Reloaded(request, reload, result)
-                        });
+                        return self.load_preview(
+                            session,
+                            project_id,
+                            path,
+                            paging::Read::Open(1),
+                            move |result| Message::Reloaded(request, reload, result),
+                        );
                     }
                     selected.editing.confirm_discard = true;
                 }
             }
             Message::Copy => {
                 if let Some(Selection {
+                    request,
+                    path,
                     preview: Load::Done(Ok(preview)),
                     editor,
                     editing,
@@ -487,7 +536,36 @@ impl Panel {
                     {
                         return clipboard::write(editor.text());
                     }
+                    if let Some(window) = &preview.window
+                        && preview.file.byte_len <= ice_workspace::files::PREVIEW_LIMIT as u64
+                    {
+                        let request = *request;
+                        return self.load_preview(
+                            session,
+                            project_id,
+                            path.clone(),
+                            paging::Read::Complete(window.version.clone()),
+                            move |result| {
+                                Message::CopyLoaded(
+                                    request,
+                                    result.and_then(|preview| {
+                                        preview.file.text.ok_or_else(|| {
+                                            "Could not read the complete file".to_owned()
+                                        })
+                                    }),
+                                )
+                            },
+                        );
+                    }
                     return clipboard::write(text.clone());
+                }
+            }
+            Message::CopyLoaded(request, result) => {
+                if let Some(selection) = self.selection.as_mut().filter(|s| s.request == request) {
+                    match result {
+                        Ok(text) => return clipboard::write(text),
+                        Err(error) => selection.editing.error = Some(error),
+                    }
                 }
             }
             Message::OpenInEditor(id) => {
@@ -568,7 +646,13 @@ impl Panel {
         }
     }
 
-    fn select(&mut self, session: Source<'_>, project_id: &str, path: PathBuf) -> Task<Message> {
+    fn select(
+        &mut self,
+        session: Source<'_>,
+        project_id: &str,
+        path: PathBuf,
+        target: Option<(usize, usize)>,
+    ) -> Task<Message> {
         self.park_draft();
         if let Some(selection) = self.drafts.remove(&(self.checkout.clone(), path.clone())) {
             self.selection = Some(selection);
@@ -585,9 +669,13 @@ impl Panel {
         });
         self.opening_editor = None;
         self.editor_error = None;
-        let preview = self.load_preview(session, project_id, path, move |result| {
-            Message::PreviewLoaded(request, result)
-        });
+        let preview = self.load_preview(
+            session,
+            project_id,
+            path,
+            paging::Read::Open(target.map_or(1, |t| t.0)),
+            move |result| Message::PreviewLoaded(request, result),
+        );
         Task::batch([preview, self.discover_editors(), self.tree_scroll.restore()])
     }
 
@@ -596,6 +684,7 @@ impl Panel {
         session: Source<'_>,
         project_id: &str,
         path: PathBuf,
+        read: paging::Read,
         loaded: impl Fn(Result<PreparedPreview, String>) -> Message + Send + 'static,
     ) -> Task<Message> {
         match session {
@@ -615,23 +704,43 @@ impl Panel {
             }
             Source::Remote { client, thread, .. } => {
                 let client = client.clone();
-                let params = file_request(project_id, thread, &path);
+                let mut params = file_request(project_id, thread, &path);
+                read.configure(&mut params);
                 Task::perform(
                     async move {
                         let result = client
                             .request("workspace.previewFile", params)
                             .await
                             .map_err(|error| error.to_string())?;
-                        let file =
+                        let supports_edits = result["supportsEdits"] == true;
+                        let window: Option<ice_workspace::files::LineWindow> = result
+                            .get("window")
+                            .map(|value| serde_json::from_value(value.clone()))
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        let file: Preview =
                             serde_json::from_value(result).map_err(|error| error.to_string())?;
+                        if let Some(window) = &window
+                            && (window.first == 0
+                                || window.last < window.first
+                                || window.last
+                                    > file.byte_len.min(usize::MAX as u64 - 1024) as usize + 1
+                                || !file.truncated
+                                || file.revision.is_some()
+                                || !file.text.as_ref().is_some_and(|text| {
+                                    text.split('\n').count() == window.last - window.first + 1
+                                }))
+                        {
+                            return Err("Invalid remote file window".to_owned());
+                        }
                         ice_desktop_platform::blocking(move || {
                             let userdata =
                                 ice::runtime::RuntimePaths::resolve(None)?.userdata_dir();
-                            Ok(PreparedPreview::new(
-                                file,
-                                &path,
-                                &syntax::directory(&userdata),
-                            ))
+                            let mut prepared =
+                                PreparedPreview::new(file, &path, &syntax::directory(&userdata));
+                            prepared.supports_edits = supports_edits;
+                            prepared.window = window;
+                            Ok(prepared)
                         })
                         .await
                     },
@@ -682,7 +791,7 @@ impl Panel {
             && self.matches_scope(Source::Local(session), project_id)
             && syntax::package_for_path(path).is_some_and(|package| package.id == language)
         {
-            return self.select(Source::Local(session), project_id, path.clone());
+            return self.select(Source::Local(session), project_id, path.clone(), None);
         }
         Task::none()
     }
@@ -904,7 +1013,7 @@ impl Panel {
     pub fn comment(&self, request: u64) -> Option<ice::prompt_context::Reference> {
         let selection = self.selection.as_ref().filter(|s| s.request == request)?;
         let editor = selection.editor.as_ref()?;
-        let lines = editing::selected_lines(editor.cursor())?;
+        let mut lines = iced_code_editor::selected_lines(editor.cursor())?;
         let snapshot = editor
             .lines()
             .skip(lines.start)
@@ -912,6 +1021,8 @@ impl Panel {
             .map(|line| line.text.to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        let offset = selection.offset();
+        lines = lines.start + offset..lines.end + offset;
         let path = mention_path(&selection.path);
         let label = if lines.len() == 1 {
             format!("L{}", lines.end)
@@ -1052,7 +1163,9 @@ impl Panel {
         };
         let label =
             ice_ui::ellipsized::sized_label(&path, Some(colors.text), Fill, style::scaled(13.0));
-        column![
+        // Iced matches children by position. Keep optional notices in the header
+        // so showing or clearing a save status never replaces the editor tree.
+        let header = column![
             row![
                 style::icon_button(
                     lucide::ARROW_LEFT,
@@ -1064,7 +1177,7 @@ impl Panel {
                 selection
                     .editor
                     .as_ref()
-                    .and_then(|editor| editing::selected_lines(editor.cursor()))
+                    .and_then(|editor| iced_code_editor::selected_lines(editor.cursor()))
                     .map(|_| style::icon_button(
                         lucide::MESSAGE_SQUARE_PLUS,
                         i18n::composer().comment,
@@ -1164,11 +1277,9 @@ impl Panel {
             ]
             .align_y(Center)
             .padding([0, 8])),
-            content,
         ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+        .width(Fill);
+        column![header, content].width(Fill).height(Fill).into()
     }
 
     fn editor_menu(&self, colors: Colors) -> Element<'_, Message> {
@@ -1237,6 +1348,8 @@ fn preview_content<'a>(
             .into();
     };
     let notice = match (preview.file.truncated, preview.shortened_text.is_some()) {
+        _ if preview.window.as_ref().is_some_and(|w| w.editable) => None,
+        _ if preview.window.as_ref().is_some_and(|w| !w.clipped) => Some(pt.file_read_only.into()),
         (true, shortened) => Some(locale.file_preview_truncated(preview.file.byte_len, shortened)),
         (false, true) => Some(pt.preview_lines_shortened.into()),
         (false, false) if !preview.writable() => Some(pt.file_read_only.into()),
@@ -1248,7 +1361,7 @@ fn preview_content<'a>(
     // Iced counts visible lines by division, while cosmic-text adds their
     // heights. Whole logical pixels keep both counts in sync on redraw.
     let line_height = text::LineHeight::default().to_absolute(size).0.round();
-    let digits = editor.line_count().max(1).ilog10() + 1;
+    let digits = (editor.line_count() + preview.offset()).max(1).ilog10() + 1;
     let width = size.0 * 0.67 * digits.max(2) as f32 + 16.0;
     let field = text_editor(editor)
         .font(Font::MONOSPACE)
@@ -1280,6 +1393,7 @@ fn preview_content<'a>(
     };
     let code = Element::new(gutter::Numbered {
         content,
+        offset: preview.offset(),
         width,
         size,
         line_height,
@@ -1404,27 +1518,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn file_uses_the_full_height_with_or_without_the_optional_tree()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use ice_ui::test_interface::Interface;
-
-        let path = PathBuf::from("docs/evidence/data.log");
-        let text = "one line of a long document\n".repeat(120);
-        let mut panel = Panel::default();
-        panel.directories.insert(
-            PathBuf::new(),
-            Load::Done(Ok(vec![Entry {
-                path: "docs".into(),
-                kind: Kind::Directory,
-            }])),
-        );
-        panel.selection = Some(Selection {
+    fn editable_panel(path: &Path, text: String) -> Panel {
+        let selection = Selection {
             request: 1,
-            path: path.clone(),
+            path: path.to_owned(),
             editor: Some(text_editor::Content::with_text(&text)),
             editing: Default::default(),
             preview: Load::Done(Ok(PreparedPreview {
+                supports_edits: false,
+                window: None,
+                view: Default::default(),
                 file: Preview {
                     byte_len: text.len() as u64,
                     text: Some(text),
@@ -1434,7 +1537,96 @@ mod tests {
                 shortened_text: None,
                 highlighting: None,
             })),
-        });
+        };
+        Panel {
+            selection: Some(selection),
+            ..Panel::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn file_editor_keeps_focus_when_save_status_changes() -> Result<(), &'static str> {
+        use ice_ui::test_interface::Interface;
+        use iced::{Event, keyboard, mouse};
+
+        let path = Path::new("notes.txt");
+        let mut panel = editable_panel(path, String::new());
+        let colors = style::Appearance::Light.colors();
+        let mut ui = Interface::new(iced::Size::new(720., 360.)).await?;
+        let (labels, _) = ui.prepare(panel.view_file(path, colors, 720., None), None);
+        let point = labels
+            .containers
+            .get(&iced::widget::Id::new("files-editor"))
+            .ok_or("missing editor")?
+            .center();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            let (_, messages) = ui.prepare(
+                panel.view_file(path, colors, 720., None),
+                Some((Event::Mouse(event), point)),
+            );
+            for message in messages {
+                let _ = panel.selection.as_mut().ok_or("file")?.apply(message);
+            }
+        }
+
+        for (letter, code) in [
+            ("a", keyboard::key::Code::KeyA),
+            ("b", keyboard::key::Code::KeyB),
+            ("c", keyboard::key::Code::KeyC),
+        ] {
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(letter.into()),
+                modified_key: keyboard::Key::Character(letter.into()),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some(letter.into()),
+                repeat: false,
+            });
+            let (_, messages) = ui.prepare(
+                panel.view_file(path, colors, 720., None),
+                Some((event, point)),
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::EditorAction(_, action)] if action.is_edit()),
+                "editor lost focus while typing {letter}: {messages:?}"
+            );
+            let selection = panel.selection.as_mut().ok_or("file")?;
+            for message in messages {
+                let _ = selection.apply(message);
+            }
+            if letter == "b" {
+                selection.editing.saving = Some("ab".into());
+                selection.saved(Ok("revision-2".into()));
+                assert!(!selection.modified());
+            }
+        }
+        let editor = panel
+            .selection
+            .as_ref()
+            .and_then(|file| file.editor.as_ref())
+            .ok_or("editor")?;
+        assert_eq!(editor.text(), "abc");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_uses_the_full_height_with_or_without_the_optional_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ice_ui::test_interface::Interface;
+
+        let path = PathBuf::from("docs/evidence/data.log");
+        let mut panel = editable_panel(&path, "one line of a long document\n".repeat(120));
+        panel.directories.insert(
+            PathBuf::new(),
+            Load::Done(Ok(vec![Entry {
+                path: "docs".into(),
+                kind: Kind::Directory,
+            }])),
+        );
         let colors = style::Appearance::Light.colors();
         let mut ui = Interface::new(iced::Size::new(720., 600.)).await?;
         for (width, explorer_width, show_tree) in [

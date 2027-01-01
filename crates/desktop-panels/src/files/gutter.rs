@@ -17,6 +17,7 @@ pub(super) struct Numbered<'a> {
     pub size: Pixels,
     pub line_height: f32,
     pub current: usize,
+    pub offset: usize,
     pub colors: Colors,
 }
 
@@ -120,7 +121,7 @@ impl Widget<Message, Theme, Renderer> for Numbered<'_> {
             };
             renderer.fill_text(
                 text::Text {
-                    content: (line + 1).to_string(),
+                    content: (self.offset + line + 1).to_string(),
                     bounds: Size::new(self.width - 8.0, self.line_height),
                     size: self.size,
                     font: Font::MONOSPACE,

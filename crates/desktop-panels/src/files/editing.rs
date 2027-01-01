@@ -1,11 +1,10 @@
-use std::{collections::VecDeque, path::PathBuf};
+use std::path::PathBuf;
 
 use ice_workspace::files::{Preview, WorkspaceFiles};
 use iced::{
     Task,
-    widget::text_editor::{self, Action, Binding, Content, Cursor, KeyPress, Position},
+    widget::text_editor::{self, Binding, Content, KeyPress},
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Load, Message, Panel, PreparedPreview, Selection, Source, file_request, syntax};
 
@@ -18,10 +17,12 @@ pub(super) struct Editing {
     pub confirm_discard: bool,
     pub conflict: Option<Conflict>,
     pub reloading: Option<u64>,
+    pub page_request: Option<u64>,
+    pub deferred: Vec<Message>,
+    pub detached: bool,
+    pub offscreen: Option<text_editor::Position>,
     generation: u64,
-    current: Option<String>,
-    undo: VecDeque<(String, Cursor)>,
-    redo: Vec<(String, Cursor)>,
+    history: iced_code_editor::History,
 }
 
 pub(super) struct Conflict {
@@ -34,65 +35,16 @@ impl Conflict {
         let text = file.text?;
         Some(Self {
             revision: file.revision?,
-            disk: Content::with_text(&text),
+            disk: iced_code_editor::content(&text),
         })
     }
 }
 
 impl Editing {
     pub fn pending(&self) -> bool {
-        self.dirty || self.saving.is_some() || self.conflict.is_some()
-    }
-
-    fn history(&mut self, editor: &mut Content, redo: bool) -> bool {
-        let snapshot = if redo {
-            self.redo.pop()
-        } else {
-            self.undo.pop_back()
-        };
-        let Some((text, cursor)) = snapshot else {
-            return false;
-        };
-        let previous = (
-            self.current.take().unwrap_or_else(|| editor.text()),
-            editor.cursor(),
-        );
-        if redo {
-            self.undo.push_back(previous);
-        } else {
-            self.redo.push(previous);
-        }
-        *editor = Content::with_text(&text);
-        editor.move_to(cursor);
-        self.current = Some(text);
-        true
-    }
-
-    fn remember(&mut self, text: String, cursor: Cursor) {
-        self.redo.clear();
-        self.undo.push_back((text, cursor));
-        let mut bytes: usize = self.undo.iter().map(|(text, _)| text.len()).sum();
-        while self.undo.len() > 64 || bytes > 4 * 1024 * 1024 {
-            let Some((removed, _)) = self.undo.pop_front() else {
-                break;
-            };
-            bytes -= removed.len();
-        }
+        self.dirty || self.saving.is_some() || self.conflict.is_some() || !self.deferred.is_empty()
     }
 }
-
-pub(super) fn selected_lines(cursor: Cursor) -> Option<std::ops::Range<usize>> {
-    let mut first = cursor.position;
-    let mut last = cursor.selection?;
-    if (first.line, first.column) > (last.line, last.column) {
-        std::mem::swap(&mut first, &mut last);
-    }
-    if first == last {
-        return None;
-    }
-    Some(first.line..last.line + usize::from(last.column != 0))
-}
-
 pub(super) fn binding(event: KeyPress, request: u64) -> Option<Binding<Message>> {
     if matches!(event.status, text_editor::Status::Focused { .. })
         && event.modifiers.command()
@@ -115,29 +67,13 @@ pub(super) fn binding(event: KeyPress, request: u64) -> Option<Binding<Message>>
 
 impl Selection {
     pub(super) fn jump(&mut self) {
+        let offset = self.offset();
         let (Some(editor), Some((line, column))) = (&mut self.editor, self.editing.target) else {
             return;
         };
         self.editing.target = None;
-        let line = line
-            .saturating_sub(1)
-            .min(editor.line_count().saturating_sub(1));
-        let Some(row) = editor.line(line) else {
-            return;
-        };
-        // Link locations are one-based. Cosmic Text uses byte offsets.
-        let column = row
-            .text
-            .grapheme_indices(true)
-            .nth(column.saturating_sub(1))
-            .map_or(row.text.len(), |(index, _)| index);
-        if editor.cursor().selection.is_some() {
-            editor.perform(Action::Move(text_editor::Motion::Left));
-        }
-        editor.move_to(Cursor {
-            position: Position { line, column },
-            selection: None,
-        });
+        self.editing.offscreen = None;
+        iced_code_editor::jump(editor, line.saturating_sub(offset), column);
     }
 
     pub(super) fn modified(&self) -> bool {
@@ -154,33 +90,23 @@ impl Selection {
             editor.perform(action.clone());
             return Task::none();
         }
-        if !preview.writable() {
+        if !preview.writable() && !self.editing.detached {
             return Task::none();
         }
         let editing = &mut self.editing;
-        match message {
-            Message::EditorAction(_, action) => {
-                let before = editing.current.take().unwrap_or_else(|| editor.text());
-                let cursor = editor.cursor();
-                editor.perform(action);
-                let after = editor.text();
-                let changed = after != before;
-                editing.current = Some(after);
-                if !changed {
-                    return Task::none();
-                }
-                editing.remember(before, cursor);
-            }
-            Message::History(_, redo) => {
-                if !editing.history(editor, redo) {
-                    return Task::none();
-                }
-            }
-            _ => return Task::none(),
-        }
         let original = preview.file.text.as_deref().unwrap_or_default();
-        editing.dirty = editing.current.as_deref()
-            != Some(original.strip_prefix('\u{feff}').unwrap_or(original));
+        let original = original.strip_prefix('\u{feff}').unwrap_or(original);
+        let changed = match message {
+            Message::EditorAction(_, action) => {
+                editing.history.edit(editor, action, original.len())
+            }
+            Message::History(_, redo) => editing.history.restore(editor, redo),
+            _ => false,
+        };
+        if !changed {
+            return Task::none();
+        }
+        editing.dirty = editing.history.differs(editor, original);
         if !editing.dirty {
             editing.error = None;
         }
@@ -203,10 +129,10 @@ impl Selection {
         if self.editing.generation != generation {
             return Task::none();
         }
-        let Some(text) = &self.editing.current else {
+        let Some(editor) = &self.editor else {
             return Task::none();
         };
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = editor.text().replace("\r\n", "\n").replace('\r', "\n");
         let path = self.path.clone();
         let request = self.request;
         let local = match session {
@@ -261,7 +187,10 @@ impl Selection {
 
 impl PreparedPreview {
     pub(super) fn writable(&self) -> bool {
-        self.file.revision.is_some() && !self.file.truncated && self.shortened_text.is_none()
+        self.window.is_none()
+            && self.file.revision.is_some()
+            && !self.file.truncated
+            && self.shortened_text.is_none()
     }
 }
 
@@ -392,7 +321,16 @@ impl Panel {
                 let client = client.clone();
                 let read = file_request(project, thread, &path);
                 let mut params = read.clone();
-                params["text"] = text.into();
+                // An explicit conflict overwrite is based on the newly read disk revision.
+                if preview.supports_edits
+                    && !overwrite
+                    && let Some(base) = &preview.file.text
+                {
+                    params["edit"] =
+                        serde_json::json!(ice_workspace::files::TextEdit::between(base, &text));
+                } else {
+                    params["text"] = text.clone().into();
+                }
                 params["expectedRevision"] = expected.clone().into();
                 Task::perform(
                     async move {
@@ -410,8 +348,16 @@ impl Panel {
                                     .ok()
                                     .and_then(|value| serde_json::from_value(value).ok())
                                     .filter(|file| changed(file, &expected));
-                                disk.map(|file| Message::Conflict(request, file))
-                                    .ok_or_else(|| error.to_string())
+                                if let Some(file) = disk {
+                                    if file.text.as_deref() == Some(&text)
+                                        && let Some(revision) = file.revision
+                                    {
+                                        return Ok(Message::Saved(request, Ok(revision)));
+                                    }
+                                    Ok(Message::Conflict(request, file))
+                                } else {
+                                    Err(error.to_string())
+                                }
                             }
                         }
                     },

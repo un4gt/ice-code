@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/iced_renderer", "vendor/cryoglyph", "vendor/iced_tiny_skia"]
+exclude = ["vendor/iced_graphics", "vendor/iced_renderer", "vendor/cryoglyph", "vendor/iced_tiny_skia"]
 members = [
     "crates/cli",
     "crates/core",
@@ -20,6 +20,7 @@ members = [
     "crates/desktop-usage",
     "crates/grammar-api",
     "crates/grammars",
+    "crates/iced-code-editor",
     "crates/iced-context-window",
     "crates/iced-cpui",
     "crates/iced-text",
@@ -43,6 +44,8 @@ members = [
 
 # iced 0.14 fixes the concrete Renderer used by widgets and by shadcn-iced.
 [patch.crates-io]
+# File editors opt in to a bounded initial viewport and layout cache eviction.
+iced_graphics = { path = "vendor/iced_graphics" }
 iced_renderer = { path = "vendor/iced_renderer" }
 cryoglyph = { path = "vendor/cryoglyph" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
@@ -55,6 +58,7 @@ edition = "2024"
 ice-session = { path = "crates/session" }
 ice-ssh = { path = "crates/ssh" }
 iced-virtual-list = { path = "crates/iced-virtual-list" }
+iced-code-editor = { path = "crates/iced-code-editor" }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytes = "1"
 http-body-util = "0.1"
