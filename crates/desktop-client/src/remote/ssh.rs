@@ -107,7 +107,7 @@ impl Remote {
         let name = ice::sharing::session_cookie_name(tunnel.remote_port());
         self.cookie = format!("{name}={secret}").into();
         route.tunnel = Some(Arc::new(tunnel));
-        tracing::info!(environment = %expected, "restored ICE Code SSH tunnel");
+        tracing::debug!(environment = %expected, "restored ICE Code SSH tunnel");
         Ok(self)
     }
 }

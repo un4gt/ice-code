@@ -1,15 +1,14 @@
 //! Process-wide diagnostics. Only executable entry points install a subscriber.
+mod file;
+
 use std::{
-    env, fs, io,
+    env, io,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
 use tracing::{Level, Metadata};
-use tracing_appender::{
-    non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard},
-    rolling::{RollingFileAppender, Rotation},
-};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{EnvFilter, Registry, filter::filter_fn, fmt, prelude::*, reload};
 
 #[derive(
@@ -144,20 +143,6 @@ fn resolve_filter(
     (default.device_filter(), None)
 }
 
-fn open_log(userdata: &Path, component: Component) -> io::Result<RollingFileAppender> {
-    let directory = component.directory(userdata);
-    // Retention scans the directory before the appender opens its first file.
-    fs::create_dir_all(&directory)?;
-    RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix(component.name())
-        .filename_suffix("log")
-        // Leave room for the current UTC day and a week of history.
-        .max_log_files(8)
-        .build(directory)
-        .map_err(io::Error::other)
-}
-
 pub fn init(userdata: &Path, component: Component, level: Option<LogLevel>) -> Guard {
     let default = match component {
         Component::Desktop(saved) => saved,
@@ -169,7 +154,7 @@ pub fn init(userdata: &Path, component: Component, level: Option<LogLevel>) -> G
     let file = if level == Some(LogLevel::None) {
         None
     } else {
-        match open_log(userdata, component) {
+        match file::LogFile::open(userdata, component) {
             Ok(appender) => {
                 let (writer, worker) = NonBlockingBuilder::default()
                     // Bound bursts without making the UI wait for disk writes.

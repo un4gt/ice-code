@@ -279,8 +279,8 @@ impl Editor {
         let t = i18n::providers();
         let mut rows = column![];
         for (&id, connection) in &self.connections.entries {
-            let label = if let Some(reason) = &connection.ssh_error {
-                format!("{} · {reason}", connection.remote.host())
+            let label = if let Some(failure) = &connection.ssh_error {
+                format!("{} · {}", connection.remote.host(), failure.message)
             } else {
                 match &connection.snapshot {
                     Some(snapshot) if connection.remote.ssh_target().is_some() => {

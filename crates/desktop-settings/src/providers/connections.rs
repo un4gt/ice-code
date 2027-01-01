@@ -25,9 +25,38 @@ pub struct Connection {
     // A restored session must retain its identity even before the first snapshot.
     environment: Option<Uuid>,
     pub(super) retries: u8,
-    pub(super) ssh_error: Option<String>,
+    pub(super) ssh_error: Option<SshFailure>,
     activate_on_ready: bool,
     watch: iced::task::Handle,
+}
+
+pub(super) struct SshFailure {
+    pub(super) message: String,
+    kind: io::ErrorKind,
+    attempts: u64,
+}
+
+impl SshFailure {
+    // The retry counter stops at the backoff ceiling. Track the whole outage
+    // separately, including SSH diagnostics that share ErrorKind::Other.
+    fn record(previous: &mut Option<Self>, error: &io::Error) -> bool {
+        let kind = error.kind();
+        let message = if kind == io::ErrorKind::PermissionDenied {
+            super::i18n::providers().ssh_reconnect.to_owned()
+        } else {
+            error.to_string()
+        };
+        let attempts = previous.as_ref().map_or(1, |last| last.attempts + 1);
+        let changed = previous
+            .as_ref()
+            .is_none_or(|last| last.kind != kind || last.message != message);
+        *previous = Some(Self {
+            message,
+            kind,
+            attempts,
+        });
+        changed
+    }
 }
 
 #[derive(Default)]
@@ -180,12 +209,14 @@ impl Editor {
         connection.online = false;
         if connection.remote.ssh_target().is_some() {
             connection.remote.close_tunnel();
-            connection.ssh_error = Some(if error.kind() == io::ErrorKind::PermissionDenied {
-                super::i18n::providers().ssh_reconnect.to_owned()
-            } else {
-                error.to_string()
-            });
-            tracing::warn!(environment = ?connection.environment, kind = ?error.kind(), retry = connection.retries, "SSH environment disconnected");
+            if SshFailure::record(&mut connection.ssh_error, error) {
+                tracing::warn!(
+                    environment = ?connection.environment,
+                    kind = ?error.kind(),
+                    retry = connection.retries,
+                    "SSH environment disconnected"
+                );
+            }
         }
         if !connection.managed {
             if connection.environment.is_none() {
@@ -245,7 +276,13 @@ impl Editor {
         let select_ssh = remember && connection.remote.ssh_target().is_some();
         connection.environment = Some(environment);
         connection.retries = 0;
-        connection.ssh_error = None;
+        if let Some(failure) = connection.ssh_error.take() {
+            tracing::info!(
+                %environment,
+                failed_attempts = failure.attempts,
+                "SSH environment reconnected"
+            );
+        }
         connection.online = true;
         connection.snapshot = Some(snapshot);
         let mut target = id;
@@ -358,5 +395,28 @@ impl Settings {
         if let Some((&id, _)) = self.connections().iter().find(|(_, c)| c.managed) {
             self.provider_editor.remove_connection(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_warnings_follow_outages_and_changes_in_reason() {
+        let mut failure = None;
+        let refused = io::Error::other("connection refused");
+        assert!(SshFailure::record(&mut failure, &refused));
+        for _ in 0..60 {
+            assert!(!SshFailure::record(&mut failure, &refused));
+        }
+        let timeout = io::Error::other("timed out");
+        assert!(SshFailure::record(&mut failure, &timeout));
+        assert!(SshFailure::record(
+            &mut failure,
+            &io::Error::new(io::ErrorKind::TimedOut, "timed out")
+        ));
+        assert_eq!(failure.take().map(|last| last.attempts), Some(63));
+        assert!(SshFailure::record(&mut failure, &refused));
     }
 }
