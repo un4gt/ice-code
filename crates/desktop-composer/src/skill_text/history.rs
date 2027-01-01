@@ -1,5 +1,6 @@
 use super::{Action, Content, Cursor, DraftText, Edit, Mark, Motion};
 use ice::orchestration::Thread;
+use ice::prompt_context::Reference;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -26,23 +27,31 @@ struct Snapshot {
     cursor: Cursor,
     marks: Vec<Mark>,
     recalled_id: Option<String>,
+    // Only a prompt recall replaces the cards. Some(empty) restores a blank
+    // draft, while a text-only edit leaves the current cards untouched.
+    references: Option<Vec<Reference>>,
 }
 
 impl DraftText {
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self, references: Option<Vec<Reference>>) -> Snapshot {
         Snapshot {
             text: self.text(),
             cursor: self.cursor(),
             marks: self.marks.clone(),
             recalled_id: self.history.recalled_id.clone(),
+            references,
         }
     }
 
     pub(crate) fn checkpoint(&mut self) {
+        self.record_checkpoint(None);
+    }
+
+    fn record_checkpoint(&mut self, references: Option<Vec<Reference>>) {
         const MAX_STEPS: usize = 100;
         const TEXT_BUDGET: usize = 4 * 1024 * 1024;
 
-        let snapshot = self.snapshot();
+        let snapshot = self.snapshot(references);
         let history = &mut self.history;
         history.redo.clear();
         history.group = None;
@@ -57,6 +66,12 @@ impl DraftText {
             .take(MAX_STEPS)
             .take_while(|step| {
                 bytes += step.text.len();
+                if let Some(references) = &step.references {
+                    for reference in references {
+                        bytes += reference.excerpt().len()
+                            + reference.comment().unwrap_or_default().len();
+                    }
+                }
                 bytes <= TEXT_BUDGET
             })
             .count()
@@ -107,7 +122,7 @@ impl DraftText {
         self.perform(action);
     }
 
-    pub(crate) fn restore_edit(&mut self, redo: bool) -> bool {
+    pub(crate) fn restore_edit(&mut self, redo: bool, references: &mut Vec<Reference>) -> bool {
         let previous = if redo {
             self.history.redo.pop()
         } else {
@@ -116,7 +131,10 @@ impl DraftText {
         let Some(previous) = previous else {
             return false;
         };
-        let current = self.snapshot();
+        let outgoing = previous
+            .references
+            .map(|saved| std::mem::replace(references, saved));
+        let current = self.snapshot(outgoing);
         if redo {
             self.history.undo.push_back(current);
         } else {
@@ -139,13 +157,14 @@ impl DraftText {
         self.history.recalled_id.is_some()
     }
 
-    // Only return text when the prompt changed. Moving within a wrapped message
+    // Only return a skill lookup decision when the prompt changed. Moving within a wrapped message
     // must leave its in-flight skill lookup intact.
     pub(crate) fn recall(
         &mut self,
         thread: Option<&Thread>,
         newer: bool,
-    ) -> Option<(bool, Vec<ice::prompt_context::Reference>)> {
+        references: &mut Vec<Reference>,
+    ) -> Option<bool> {
         let motion = Action::Move(if newer { Motion::Down } else { Motion::Up });
         // An edit may have arrived since the key binding was evaluated.
         if self.cursor().selection.is_some() || (!self.is_recalled() && !self.is_empty()) {
@@ -185,18 +204,19 @@ impl DraftText {
             Some(prompts.get(current.map_or(0, |index| index + 1))?)
         };
 
-        self.checkpoint();
+        self.record_checkpoint(Some(std::mem::take(references)));
         self.content = Content::new();
         self.marks.clear();
         self.layout = None;
         self.clicked_mark = None;
         let Some(&(id, text)) = entry else {
-            return Some((false, Vec::new()));
+            return Some(false);
         };
         self.history.recalled_id = Some(id.to_owned());
-        let (text, references) = ice::prompt_context::extract(text);
+        let (text, restored) = ice::prompt_context::extract(text);
+        *references = restored;
         let resolve = text.contains('$');
         self.perform(Action::Edit(Edit::Paste(text.into())));
-        Some((resolve, references))
+        Some(resolve)
     }
 }

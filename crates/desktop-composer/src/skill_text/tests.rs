@@ -126,12 +126,13 @@ fn pasted_mentions_remain_atomic_through_selection_deletion_and_multiline_edits(
 fn undo_restores_selection_references_and_trailing_newlines()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut draft = DraftText::default();
+    let mut references = Vec::new();
     for c in "abc".chars() {
         draft.edit(Action::Edit(Edit::Insert(c)));
     }
-    assert!(draft.restore_edit(false));
+    assert!(draft.restore_edit(false, &mut references));
     assert_eq!(draft.prompt(), "");
-    assert!(draft.restore_edit(true));
+    assert!(draft.restore_edit(true, &mut references));
     assert_eq!(draft.prompt(), "abc");
     draft.append_file("src/main.rs".into());
     draft.edit(Action::Edit(Edit::Paste("$git-commit".to_owned().into())));
@@ -142,16 +143,111 @@ fn undo_restores_selection_references_and_trailing_newlines()
     draft.edit(Action::SelectAll);
     let cursor = draft.cursor();
     draft.edit(Action::Edit(Edit::Paste("替换".to_owned().into())));
-    assert!(draft.restore_edit(false));
+    assert!(draft.restore_edit(false, &mut references));
     assert_eq!(draft.prompt(), original);
     assert_eq!(draft.cursor(), cursor);
     assert_eq!(draft.selected_source(), Some(original.clone()));
-    assert!(draft.restore_edit(true));
+    assert!(draft.restore_edit(true, &mut references));
     assert_eq!(draft.prompt(), "替换");
-    assert!(draft.restore_edit(false));
+    assert!(draft.restore_edit(false, &mut references));
     draft.edit(Action::Edit(Edit::Insert('新')));
-    assert!(!draft.restore_edit(true));
+    assert!(!draft.restore_edit(true, &mut references));
     assert_eq!(draft.prompt(), "新");
+    Ok(())
+}
+
+#[tokio::test]
+async fn undoing_recall_restores_the_matching_references_before_sending()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Composer, Context, Defaults, FollowUpBehavior, Service};
+    use ice::orchestration::{ModelSelection, RunStatus, Workspace};
+    use ice::prompt_context::{Reference, compose};
+
+    let dir = tempfile::tempdir()?;
+    let session = ice_code_server::local::Session::open_with_config(
+        dir.path(),
+        ice::config::ConfigFile::new(dir.path().join("config.toml")),
+    )?;
+    let mut workspace = Workspace::default();
+    workspace.add_project("p".into(), dir.path().into(), "project".into(), None)?;
+    let model = ModelSelection {
+        instance_id: "codex".into(),
+        model: "m".into(),
+    };
+    workspace.open_thread("t".into(), "p".into(), "thread".into(), model)?;
+    let mut review =
+        Reference::review("main.rs", "unstaged", "Changes", 2..3, "+3", "+line".into());
+    review.set_comment("这一行".into());
+    let terminal = Reference::terminal("term", "shell", 1, 1, "output".into());
+    let thread = workspace.thread_mut("t")?;
+    for (text, reference) in [("代码", &review), ("终端", &terminal)] {
+        thread.begin(
+            text.into(),
+            compose(text, std::slice::from_ref(reference)),
+            None,
+        )?;
+        thread
+            .runs
+            .last_mut()
+            .ok_or("run")?
+            .finish(RunStatus::Completed, None);
+    }
+    let catalog = serde_json::from_value(serde_json::json!({"codex":{
+        "instance_id":"codex","display_name":"Codex","driver":"codex","enabled":true,
+        "available":true,"installed":true,"checked_at":"",
+        "models":[{"slug":"m","name":"Model","is_default":true,"reasoning_efforts":[],"supports_fast":false}]
+    }}))?;
+    let mut composer = Composer::default();
+    composer.select(Some("p"), Some("t"));
+    let context = || Context {
+        service: Service::Local(&session),
+        catalog: Some(&catalog),
+        thread: workspace.threads.get("t").map(Arc::as_ref),
+        favorites: &[],
+        side_chat: false,
+        follow_up_behavior: FollowUpBehavior::Steer,
+        slash_skills: false,
+        title_model: None,
+        directory: Some(dir.path()),
+        defaults: Defaults::new(&workspace, Some("p")),
+    };
+    let up = Message::Recall { newer: false };
+    let down = Message::Recall { newer: true };
+    for (message, text, reference) in [
+        (up.clone(), "终端", Some(&terminal)),
+        (
+            Message::Edit(Action::Edit(Edit::Insert('!'))),
+            "终端!",
+            Some(&terminal),
+        ),
+        (Message::Undo, "终端", Some(&terminal)),
+        (up, "代码", Some(&review)),
+        (Message::Undo, "终端", Some(&terminal)),
+        (Message::Undo, "", None),
+        (Message::Redo, "终端", Some(&terminal)),
+        (Message::Redo, "代码", Some(&review)),
+        (down.clone(), "终端", Some(&terminal)),
+        (down, "", None),
+        (Message::Undo, "终端", Some(&terminal)),
+        (Message::Redo, "", None),
+        (Message::Undo, "终端", Some(&terminal)),
+        (Message::Undo, "代码", Some(&review)),
+        (Message::Undo, "终端", Some(&terminal)),
+        (Message::Undo, "", None),
+    ] {
+        let _ = composer.update(message, Some(context()));
+        assert_eq!(composer.text(), text);
+        assert!(
+            composer.current().references.iter().eq(reference),
+            "references for {text:?}"
+        );
+    }
+    let _ = composer.append_text("新问题".into());
+    let _ = composer.update(Message::Redo, None);
+    // Inspect the exact outgoing prompt without running the provider task.
+    let _ = composer.update(Message::Send, Some(context()));
+    let pending = composer.current().pending.as_ref().ok_or("submission")?;
+    assert_eq!(pending.preview.prompt, "新问题");
     Ok(())
 }
 

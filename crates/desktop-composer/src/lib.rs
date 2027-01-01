@@ -757,6 +757,8 @@ impl Composer {
                     | Message::SaveQueued(_)
                     | Message::Send
                     | Message::SendAlternate
+                    | Message::Undo
+                    | Message::Redo
                     | Message::Recall { .. }
             )
         {
@@ -815,7 +817,9 @@ impl Composer {
             }
             Message::Undo | Message::Redo => {
                 if let Some(draft) = self.edit()
-                    && draft.text.restore_edit(matches!(message, Message::Redo))
+                    && draft
+                        .text
+                        .restore_edit(matches!(message, Message::Redo), &mut draft.references)
                 {
                     draft.skill_request = None;
                     self.suggestions = None;
@@ -832,9 +836,8 @@ impl Composer {
                     && draft.files.is_empty()
                     && (draft.references.is_empty() || draft.text.is_recalled())
                     && draft.queue_edit.is_none()
-                    && let Some((resolve, references)) = draft.text.recall(thread, newer)
+                    && let Some(resolve) = draft.text.recall(thread, newer, &mut draft.references)
                 {
-                    draft.references = references;
                     draft.skill_request = None;
                     if resolve {
                         return self.after_text_edit(context.as_ref(), true);
