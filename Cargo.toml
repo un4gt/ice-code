@@ -52,7 +52,7 @@ cryoglyph = { path = "vendor/cryoglyph" }
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 
 [workspace.package]
-version = "0.8.5"
+version = "0.8.6"
 edition = "2024"
 
 [workspace.dependencies]
