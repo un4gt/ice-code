@@ -9,9 +9,9 @@ use ice::prompt_context::Citation;
 use ice::provider::ProviderCatalogs;
 use ice::{
     orchestration::{
-        Activity, ActivityStatus, AssistantMessage, Attachment, AttachmentKind, DelegatedTask,
-        MessagePhase, Run, SteerReceipt, SteeredMessage, Thread, TimelineEntry, WaitStage,
-        Workspace,
+        Activity, ActivityKind, ActivityStatus, AssistantMessage, Attachment, AttachmentKind,
+        DelegatedTask, MessagePhase, Run, SteerReceipt, SteeredMessage, Thread, TimelineEntry,
+        WaitStage, Workspace,
     },
     provider::inventory::Skill,
 };
@@ -1348,9 +1348,7 @@ impl Transcript {
                         group += 1;
                         cards.work(run, current_group, actions, live, &self.expanded)
                     }
-                    RunItemView::Compaction(activity) => {
-                        cards.compaction(run.id, activity, &self.expanded)
-                    }
+                    RunItemView::Notice(activity) => cards.notice(run.id, activity, &self.expanded),
                     RunItemView::Subagent(task, child) => cards.subagent_card(task, child),
                 }
             };
@@ -1397,7 +1395,7 @@ impl Transcript {
                 if opened || turn_progress > 0.001 {
                     let mut collapsed_segment = Vec::new();
                     for (idx, entry) in before {
-                        if matches!(entry, RunItemView::Compaction(_)) {
+                        if matches!(entry, RunItemView::Notice(_)) {
                             if !collapsed_segment.is_empty() {
                                 assistant = assistant.push(
                                     motion::collapse(
@@ -1431,7 +1429,7 @@ impl Transcript {
                     }
                 } else {
                     for (idx, entry) in before {
-                        if matches!(entry, RunItemView::Compaction(_)) {
+                        if matches!(entry, RunItemView::Notice(_)) {
                             assistant = assistant.push(render_entry(idx, entry));
                         }
                     }
@@ -1443,13 +1441,13 @@ impl Transcript {
                 let had_subagents = entries
                     .iter()
                     .any(|entry| matches!(entry, RunItemView::Subagent(_, _)));
-                let had_compaction = entries
+                let had_notice = entries
                     .iter()
-                    .any(|entry| matches!(entry, RunItemView::Compaction(_)));
-                let has_live_compaction = entries.iter().any(|entry| {
+                    .any(|entry| matches!(entry, RunItemView::Notice(_)));
+                let has_live_notice = entries.iter().any(|entry| {
                     matches!(
                         entry,
-                        RunItemView::Compaction(item) if item.status == ActivityStatus::Running
+                        RunItemView::Notice(item) if item.status == ActivityStatus::Running
                     )
                 });
                 for (idx, entry) in entries.into_iter().enumerate() {
@@ -1461,8 +1459,8 @@ impl Transcript {
                         assistant_has_items = true;
                     }
                 }
-                if (group == 0 && !had_subagents && !had_compaction)
-                    || (run.status.is_active() && !has_live_group && !has_live_compaction)
+                if (group == 0 && !had_subagents && !had_notice)
+                    || (run.status.is_active() && !has_live_group && !has_live_notice)
                 {
                     assistant =
                         assistant.push(cards.work(run, group, Vec::new(), None, &self.expanded));
@@ -1889,7 +1887,7 @@ enum RunItemView<'a> {
     Reply(&'a AssistantMessage),
     Steer(&'a SteeredMessage, bool),
     ActivityGroup(Vec<&'a Activity>),
-    Compaction(&'a Activity),
+    Notice(&'a Activity),
     Subagent(&'a DelegatedTask, &'a Thread),
 }
 
@@ -1949,9 +1947,12 @@ fn build_run_items<'a>(run: &'a Run, workspace: &'a Workspace) -> Vec<RunItemVie
                 }
             }
             TimelineEntry::Activity(activity) => {
-                if activity.kind == ice::orchestration::ActivityKind::Compaction {
+                if matches!(
+                    activity.kind,
+                    ActivityKind::Compaction | ActivityKind::ProviderRetry(_)
+                ) {
                     flush_activities(&mut pending_activities, &mut entries);
-                    entries.push(RunItemView::Compaction(activity));
+                    entries.push(RunItemView::Notice(activity));
                     continue;
                 }
                 if cards::mcp_presentation::is_delegate_task(activity)
@@ -2004,7 +2005,7 @@ fn find_final_reply(entries: &[RunItemView<'_>]) -> Option<usize> {
             matches!(
                 entry,
                 RunItemView::ActivityGroup(_)
-                    | RunItemView::Compaction(_)
+                    | RunItemView::Notice(_)
                     | RunItemView::Subagent(_, _)
             )
         })

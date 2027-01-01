@@ -29,6 +29,50 @@ pub enum ActivityKind {
     Search,
     Agent,
     Compaction,
+    ProviderRetry(ProviderRetry),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProviderRetry {
+    pub attempt: u32,
+    pub max_attempts: Option<u32>,
+    pub reason: RetryReason,
+}
+
+impl std::fmt::Display for ProviderRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.attempt)?;
+        if let Some(max) = self.max_attempts {
+            write!(f, "/{max}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Only classified diagnostics travel with a retry. Native details can contain
+/// request URLs, authorization headers or an entire upstream response body.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryReason {
+    StreamClosed,
+    StreamTimeout,
+    StreamDisconnected,
+    Network,
+    Http(u16),
+    Other,
+}
+
+impl RetryReason {
+    pub fn description(self) -> String {
+        match self {
+            Self::StreamClosed => "Stream closed before the response completed.".into(),
+            Self::StreamTimeout => "Timed out waiting for the next stream event.".into(),
+            Self::StreamDisconnected => "Stream disconnected before completion.".into(),
+            Self::Network => "Waiting for a network connection.".into(),
+            Self::Http(status) => format!("Provider returned HTTP {status}."),
+            Self::Other => "The provider reported a temporary error.".into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

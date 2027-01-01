@@ -922,6 +922,24 @@ fn activity_item(activity: &Activity, driver: &str, preview: bool) -> Value {
         ActivityKind::Compaction => {
             json!({"type":"compaction","driver":driver,"iceKind":"compaction","title":activity.title})
         }
+        ActivityKind::ProviderRetry(retry) => {
+            let class = match retry.reason {
+                ice::orchestration::RetryReason::Http(_)
+                | ice::orchestration::RetryReason::Other => "provider_error",
+                _ => "transport_error",
+            };
+            json!({
+                "type": "error",
+                "failure": {
+                    "class": class, "message": retry.reason.description(),
+                    "code": null, "retryable": true,
+                },
+                "retry": {
+                    "attempt": retry.attempt, "maxAttempts": retry.max_attempts,
+                    "retryDelayMs": null,
+                },
+            })
+        }
         _ => {
             let tool_name = activity.title.trim();
             json!({
@@ -965,6 +983,35 @@ fn activity_item(activity: &Activity, driver: &str, preview: bool) -> Value {
 mod tests {
     use super::*;
     use ice::orchestration::{ModelSelection, QueuedRun, Run, SteeredMessage};
+
+    #[test]
+    fn provider_retry_projects_as_a_live_error_without_tool_output() {
+        use ice::orchestration::{ProviderRetry, RetryReason};
+        let retry = ProviderRetry {
+            attempt: 2,
+            max_attempts: Some(5),
+            reason: RetryReason::StreamTimeout,
+        };
+        let activity = Activity {
+            id: "retry".into(),
+            kind: ActivityKind::ProviderRetry(retry),
+            status: ActivityStatus::Running,
+            title: "Provider retry".into(),
+            detail: None,
+            read_paths: vec![],
+        };
+        for preview in [true, false] {
+            let item = activity_item(&activity, "codex", preview);
+            assert_eq!(item["type"], "error");
+            assert_eq!(
+                item["retry"],
+                json!({"attempt":2, "maxAttempts":5, "retryDelayMs":null})
+            );
+            assert_eq!(item["failure"]["class"], "transport_error");
+            assert_eq!(item["failure"]["message"], retry.reason.description());
+            assert!(item.get("toolName").is_none());
+        }
+    }
 
     #[test]
     fn shell_reports_the_actionable_request_and_classifies_a_failed_run() -> std::io::Result<()> {

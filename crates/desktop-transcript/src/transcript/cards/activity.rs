@@ -61,6 +61,7 @@ pub(super) fn current(item: &Activity) -> String {
         }
         ActivityKind::Agent => ice_desktop_client::short(&single_line(&item.title), 64),
         ActivityKind::Compaction => tt.compacting_context.into(),
+        ActivityKind::ProviderRetry(retry) => locale.provider_retry(retry, item.status),
     }
 }
 
@@ -147,7 +148,9 @@ pub(super) fn summary(items: &[&Activity]) -> String {
                 ActivityKind::Tool => tools += 1,
                 ActivityKind::Agent => agents += 1,
                 ActivityKind::Plan => plans += 1,
-                ActivityKind::Reasoning | ActivityKind::Compaction => {}
+                ActivityKind::Reasoning
+                | ActivityKind::Compaction
+                | ActivityKind::ProviderRetry(_) => {}
             }
         }
     }
@@ -212,6 +215,7 @@ pub(super) fn entry<'a>(
                 ActivityKind::Search => lucide::SEARCH,
                 ActivityKind::Agent => lucide::BOT,
                 ActivityKind::Compaction => lucide::MINIMIZE_2,
+                ActivityKind::ProviderRetry(_) => lucide::REFRESH_CW,
             };
             icon.sized(size).color(color).into()
         }

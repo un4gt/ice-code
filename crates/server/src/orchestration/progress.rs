@@ -123,7 +123,10 @@ impl Orchestration {
         }
         let tool = run.activities.iter().rev().find(|a| {
             a.status == ActivityStatus::Running
-                && !matches!(a.kind, ActivityKind::Reasoning | ActivityKind::Plan)
+                && !matches!(
+                    a.kind,
+                    ActivityKind::Reasoning | ActivityKind::Plan | ActivityKind::ProviderRetry(_)
+                )
         });
         let (stage, limit) = if run.status == RunStatus::Starting {
             (WaitStage::Starting, QUIET)

@@ -22,6 +22,7 @@ mod approval;
 pub mod command;
 mod connection;
 mod handoff;
+mod retry;
 mod revert;
 mod sessions;
 mod side_chat;
@@ -885,6 +886,9 @@ fn turn_params(
 
 fn provider_event(notification: Notification) -> io::Result<Option<ProviderEvent>> {
     let event = match notification.method.as_str() {
+        // A non-retry error is followed by turn/completed, which owns the
+        // terminal status (including the distinct usage-limit case).
+        "error" => return Ok(retry::event(&notification.params)),
         "item/completed" if notification.params["item"]["type"] == "userMessage" => {
             let params = &notification.params;
             let (Some(thread), Some(turn), Some(message)) = (

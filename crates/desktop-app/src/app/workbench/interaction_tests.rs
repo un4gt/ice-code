@@ -948,6 +948,31 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     thread.start_run()?;
     let active = thread.runs.last_mut().ok_or("run")?;
     active.provider_turn_id = Some("native".into());
+    let retry = ice::orchestration::ProviderRetry {
+        attempt: 2,
+        max_attempts: Some(5),
+        reason: ice::orchestration::RetryReason::StreamClosed,
+    };
+    active.record_activity(Activity {
+        id: "retry".into(),
+        kind: ActivityKind::ProviderRetry(retry),
+        status: ActivityStatus::Running,
+        title: "Provider retry".into(),
+        detail: None,
+        read_paths: vec![],
+    });
+    let _ = wb.sync(&state);
+    let layout = ui
+        .prepare(wb.view(&state, &settings, ui.viewport, false), None)
+        .0;
+    assert!(
+        layout
+            .at("Retrying provider (2/5) · Stream closed before the response completed.")
+            .is_some()
+    );
+    let thread = state.workspace.thread_mut("t")?;
+    let active = thread.runs.last_mut().ok_or("run")?;
+    active.activities.last_mut().ok_or("retry")?.status = ActivityStatus::Completed;
     active.record_activity(Activity {
         id: "compact".into(),
         kind: ActivityKind::Compaction,
@@ -974,6 +999,11 @@ async fn turn_changes_appear_after_settlement_and_dispatch_controls_follow_the_a
     let layout = ui
         .prepare(wb.view(&state, &settings, ui.viewport, false), None)
         .0;
+    assert!(
+        layout
+            .at("Provider recovered (2/5) · Stream closed before the response completed.")
+            .is_some()
+    );
     let queued = layout
         .text_bounds("Sending after compaction · Price")
         .ok_or("queued message")?;

@@ -97,6 +97,7 @@ pub(crate) use persistence::Pages;
 use progress::Progress;
 mod provider_settings;
 mod pull_requests;
+mod retry;
 pub(super) mod review_guides;
 pub(super) mod rollback;
 mod scheduled;
@@ -1451,6 +1452,7 @@ impl Orchestration {
                     tracing::info!(?status, unconfirmed, wait = ?run.provider_wait,
                         stop_requested = *stop.borrow(), "provider turn settled with outstanding wait or follow-ups");
                 }
+                retry::log_settlement(run, status);
                 run.finish_with_background_tools(status, error, background);
                 run.provider_failure = failure;
                 run.usage_limit_reached = usage_limit_reached;
@@ -1623,6 +1625,7 @@ impl Orchestration {
             }
         }
         tracing::debug!("provider turn started");
+        let mut retry = retry::Retries::default();
         let mut stop_deadline = None;
         let mut usage_baseline = None;
         let mut pending_approvals = HashMap::<RequestId, Uuid>::new();
@@ -1750,6 +1753,16 @@ impl Orchestration {
                 _ => None,
             };
             match event {
+                ProviderEvent::Retry {
+                    turn: current,
+                    attempt,
+                    max_attempts,
+                    reason,
+                } if current == turn && stop_deadline.is_none() => {
+                    if !retry.record(run, attempt, max_attempts, reason) {
+                        continue;
+                    }
+                }
                 ProviderEvent::InputIncluded {
                     turn: current,
                     message_id,
@@ -1768,10 +1781,16 @@ impl Orchestration {
                     );
                 }
                 event if event.timeline_turn().is_some() => {
+                    let recovered =
+                        stop_deadline.is_none() && signal.is_some() && retry.recover(run, &event);
+                    if recovered {
+                        // The text and the retry status changed together.
+                        append = None;
+                    }
                     let completed_compaction = matches!(&event, ProviderEvent::Activity { item, .. }
                         if item.kind == ActivityKind::Compaction && item.status == ActivityStatus::Completed);
                     let finished_compaction = completed_compaction && run.is_compacting();
-                    changed_timeline = event.apply_timeline(run);
+                    changed_timeline = event.apply_timeline(run) || recovered;
                     // The transcript caps stored tool output. Further output
                     // still proves progress, without publishing empty patches.
                     if !changed_timeline
@@ -1885,6 +1904,7 @@ impl Orchestration {
                     if !seen_async_questions.insert(item_id.clone()) {
                         continue;
                     }
+                    retry.complete(run);
                     run.remove_reply(&item_id);
                     run.questions.push(PendingQuestion {
                         id: Uuid::new_v4(),

@@ -127,6 +127,14 @@ pub struct Turn {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProviderEvent {
+    /// A retry owned by the provider, never an instruction to resend the turn.
+    /// Some providers stop reporting counts while waiting for the network.
+    Retry {
+        turn: Turn,
+        attempt: Option<u32>,
+        max_attempts: Option<u32>,
+        reason: ice::orchestration::RetryReason,
+    },
     /// An input entered native history. Never synthesize this from an RPC
     /// acknowledgement, unrelated output or successful turn completion.
     InputIncluded {

@@ -324,6 +324,26 @@ fn remote_follow_up_preserves_wait_and_only_restores_complete_input() -> io::Res
 }
 
 #[test]
+fn remote_provider_retry_is_distinct_from_terminal_errors() {
+    use ice::orchestration::{ActivityStatus, ProviderRetry, RetryReason};
+    let kind = ActivityKind::ProviderRetry(ProviderRetry {
+        attempt: 1,
+        max_attempts: Some(5),
+        reason: RetryReason::StreamClosed,
+    });
+    let mut item = json!({
+        "id":"r", "type":"error", "iceKind":kind, "status":"running",
+        "title":"Provider retry (1/5)", "failure":{"message":"Stream closed."},
+        "retry":{"attempt":1,"maxAttempts":5,"retryDelayMs":null}
+    });
+    let retry = read_activity(&item).expect("retry activity");
+    assert_eq!(retry.kind, kind);
+    assert_eq!(retry.status, ActivityStatus::Running);
+    item["retry"] = Value::Null;
+    assert!(read_activity(&item).is_none());
+}
+
+#[test]
 fn remote_retry_requires_explicit_server_permission_and_a_known_failure() -> io::Result<()> {
     let model = json!({"instanceId":"acp","model":"fixture"});
     let mut snapshot = json!({
@@ -349,7 +369,14 @@ fn remote_retry_requires_explicit_server_permission_and_a_known_failure() -> io:
 }
 
 fn read_activity(item: &Value) -> Option<Activity> {
+    let ice_kind = serde_json::from_value(item["iceKind"].clone()).ok();
     let (kind, label, detail) = match item["type"].as_str()? {
+        "error" if item["retry"].is_object() => {
+            let kind @ ActivityKind::ProviderRetry(_) = ice_kind? else {
+                return None;
+            };
+            (kind, &item["title"], &item["failure"]["message"])
+        }
         "command_execution" => (ActivityKind::Command, &item["input"], &item["output"]),
         "dynamic_tool" => (ActivityKind::Tool, &item["toolName"], &item["output"]),
         "reasoning" => (ActivityKind::Reasoning, &item["type"], &item["text"]),
@@ -369,7 +396,7 @@ fn read_activity(item: &Value) -> Option<Activity> {
     };
     Some(Activity {
         id: item["id"].as_str()?.into(),
-        kind: serde_json::from_value(item["iceKind"].clone()).unwrap_or(kind),
+        kind: ice_kind.unwrap_or(kind),
         status: serde_json::from_value(item["status"].clone()).ok()?,
         read_paths: serde_json::from_value(item["readPaths"].clone()).unwrap_or_default(),
         title: item["title"]

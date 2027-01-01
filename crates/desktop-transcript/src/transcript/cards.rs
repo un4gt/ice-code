@@ -375,7 +375,7 @@ impl Cards<'_> {
         Some(timeline_divider(label, self.colors))
     }
 
-    pub(super) fn compaction<'a>(
+    pub(super) fn notice<'a>(
         &self,
         run_id: Uuid,
         item: &'a Activity,
@@ -384,6 +384,23 @@ impl Cards<'_> {
         let cs = self.colors;
         let tt = i18n::transcript();
         let size = (self.preferences.typography.chat_size() * 0.88).clamp(11.5, 13.0);
+        if let ActivityKind::ProviderRetry(retry) = item.kind {
+            let (icon, color) = match item.status {
+                ActivityStatus::Running => (lucide::REFRESH_CW, cs.text),
+                ActivityStatus::Completed => (lucide::CHECK, cs.muted),
+                ActivityStatus::Failed => (lucide::CIRCLE_ALERT, cs.danger),
+                ActivityStatus::Interrupted => (lucide::CIRCLE_STOP, cs.muted),
+            };
+            let label = i18n::current().provider_retry(retry, item.status);
+            return row![
+                icon.sized(size).color(color),
+                text(label).size(size).color(color)
+            ]
+            .align_y(Center)
+            .spacing(6)
+            .width(Fill)
+            .into();
+        }
         let (color, label): (iced::Color, Element<'a, Message>) = match item.status {
             ActivityStatus::Running => {
                 return timeline_divider(

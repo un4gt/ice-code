@@ -1,4 +1,5 @@
 use super::Locale;
+use ice::orchestration::{ActivityStatus, ProviderRetry, RetryReason};
 
 pub struct Text {
     pub new_thread: &'static str,
@@ -355,6 +356,31 @@ const fn mcp_copy(
 }
 
 impl Locale {
+    pub fn provider_retry(self, retry: ProviderRetry, status: ActivityStatus) -> String {
+        let label = match (self, status) {
+            (Self::En, ActivityStatus::Running) => "Retrying provider",
+            (Self::En, ActivityStatus::Completed) => "Provider recovered",
+            (Self::En, ActivityStatus::Failed) => "Provider retry failed",
+            (Self::En, ActivityStatus::Interrupted) => "Provider retry stopped",
+            (Self::ZhCn, ActivityStatus::Running) => "正在重试",
+            (Self::ZhCn, ActivityStatus::Completed) => "连接已恢复",
+            (Self::ZhCn, ActivityStatus::Failed) => "重试失败",
+            (Self::ZhCn, ActivityStatus::Interrupted) => "已停止重试",
+        };
+        let reason = match self {
+            Self::En => retry.reason.description(),
+            Self::ZhCn => match retry.reason {
+                RetryReason::StreamClosed => "响应未完成，数据流提前关闭".into(),
+                RetryReason::StreamTimeout => "等待下一段响应超时".into(),
+                RetryReason::StreamDisconnected => "响应传输中断".into(),
+                RetryReason::Network => "网络连接不可用".into(),
+                RetryReason::Http(code) => format!("提供方返回 HTTP {code}"),
+                RetryReason::Other => "提供方报告临时错误".into(),
+            },
+        };
+        format!("{label} ({retry}) · {reason}")
+    }
+
     pub const fn transcript(self) -> &'static Text {
         match self {
             Self::En => &EN,

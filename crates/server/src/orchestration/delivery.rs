@@ -1246,6 +1246,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_retry_tracks_only_this_turn_and_waits_for_model_output() -> io::Result<()> {
+        use crate::orchestration::test_provider::TestProvider;
+        use crate::provider::Turn;
+        use ice::orchestration::{Activity, ProviderRetry, RetryReason};
+
+        let dir = tempfile::tempdir()?;
+        let service = Orchestration::open(dir.path())?;
+        let ActiveThread {
+            id,
+            mut stopped,
+            mut requests,
+        } = start_active(&service, dir.path())?;
+        let job = service.read(|ws| Job::new(ws, &ws.threads["t"], &ws.threads["t"].runs[0]))?;
+        let turn = Turn {
+            thread_id: "t".into(),
+            turn_id: "native".into(),
+        };
+        let retry = |turn, attempt: Option<u32>| ProviderEvent::Retry {
+            turn,
+            attempt,
+            max_attempts: attempt.map(|_| 5),
+            reason: RetryReason::StreamClosed,
+        };
+        let tool = |status| ProviderEvent::Activity {
+            turn: turn.clone(),
+            item: Activity {
+                id: "cmd".into(),
+                title: "test".into(),
+                kind: ActivityKind::Command,
+                detail: None,
+                read_paths: vec![],
+                status,
+            },
+        };
+        let mut provider = TestProvider {
+            events: [
+                tool(ActivityStatus::Running),
+                retry(turn.clone(), Some(1)),
+                tool(ActivityStatus::Completed),
+                retry(turn.clone(), Some(2)),
+                retry(turn.clone(), None),
+                retry(
+                    Turn {
+                        turn_id: "old".into(),
+                        ..turn.clone()
+                    },
+                    Some(5),
+                ),
+                retry(
+                    Turn {
+                        thread_id: "child".into(),
+                        ..turn.clone()
+                    },
+                    Some(4),
+                ),
+                ProviderEvent::TextCompleted {
+                    turn: turn.clone(),
+                    item_id: "reply".into(),
+                    text: "ok".into(),
+                },
+                retry(turn.clone(), Some(1)),
+                ProviderEvent::TurnFinished {
+                    turn: turn.clone(),
+                    status: TurnStatus::Interrupted,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let outcome = service
+            .observe_turn(&mut provider, turn, &job, &mut stopped, &mut requests)
+            .await?;
+        assert_eq!(outcome, TurnStatus::Interrupted);
+        assert!(provider.received.is_empty());
+        service.read(|ws| {
+            let run = &ws.threads["t"].runs[0];
+            assert_eq!(run.activities.len(), 3);
+            let recovered = &run.activities[1];
+            assert_eq!(
+                recovered.kind,
+                ActivityKind::ProviderRetry(ProviderRetry {
+                    attempt: 3,
+                    max_attempts: None,
+                    reason: RetryReason::StreamClosed,
+                })
+            );
+            assert_eq!(recovered.status, ActivityStatus::Completed);
+            assert_ne!(recovered.id, run.activities[2].id);
+            assert_eq!(run.activities[2].status, ActivityStatus::Running);
+            for (status, expected) in [
+                (RunStatus::Interrupted, ActivityStatus::Interrupted),
+                (RunStatus::Failed, ActivityStatus::Failed),
+                (RunStatus::Completed, ActivityStatus::Completed),
+            ] {
+                let mut settled = run.clone();
+                settled.finish(status, None);
+                assert_eq!(settled.activities[1].status, ActivityStatus::Completed);
+                assert_eq!(settled.activities[2].status, expected);
+            }
+        })?;
+        service.lock()?.active.remove(&id);
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compaction_flushes_only_follow_ups_for_this_turn_once() -> io::Result<()> {
         use crate::orchestration::test_provider::TestProvider;
         use crate::provider::Turn;

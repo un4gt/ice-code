@@ -19,8 +19,8 @@ mod threads;
 
 pub use conversation::{
     Activity, ActivityKind, ActivityStatus, Attachment, AttachmentKind, LinkRequest,
-    LinkRequestStatus, MessagePhase, RunItem, SecretDelivery, SecretField, SecretRequest,
-    SecretStatus,
+    LinkRequestStatus, MessagePhase, ProviderRetry, RetryReason, RunItem, SecretDelivery,
+    SecretField, SecretRequest, SecretStatus,
 };
 pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask, ScheduledTaskSettings};
 pub use side_chat::SideChat;
