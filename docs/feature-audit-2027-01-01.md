@@ -17,20 +17,47 @@
 
 ## 修复进度与后续顺序
 
-上表和各分项保留巡检时的结论。8 项已确认问题中，4 项已修复并复测，4 项待处理。
+上表和各分项保留巡检时的结论。8 项已确认问题均已修复并复测。
 
 | 已修复 | 验证范围 | 本地提交 |
 |---|---|---|
+| [A2.2 Diff 行批注](#a2-diff-与终端) | 旧响应保留拖选起点和选区，切换文件或替换补丁后清除 | [本轮变更](../crates/desktop-panels/src/diff/review.rs#L317) |
 | [A3.2 历史输入](#a3-输入与草稿) | 撤销和重做同步恢复正文与引用 | `bdc24e9` |
+| [A5.2 引用回跳](#a5-侧栏引用与设置) | 重叠文字按原选区定位，原文变化后结合前后文和距离重新定位 | [本轮变更](../crates/desktop-transcript/src/transcript/selection/geometry.rs#L127) |
+| [B2.1 手动压缩](#b2-上下文与交互) | 新建、编辑、立即发送、恢复、自动出队都检查其他待发消息 | [本轮变更](message-delivery.md) |
+| [B5.2 远端能力与模型选项](#b5-通用能力与等待状态) | Claude、Pi 真机验证审批、提问和会话关联，队列启动前复核模型选项 | [提供方能力](../crates/core/src/provider.rs#L228) · [远端投影](../crates/server/src/rpc/projection/active.rs#L105) · [队列](message-delivery.md) |
 | [C3.2 原地回退（实验性）](#c3-分叉回退与导出) | 模拟 Codex 回执丢失、存储失败和重启恢复 | `0b1e8fb` |
 | [C4.3 远端保存](#c4-分页同步与文件) | 本机回环验证增量保存、大替换和冲突时保留草稿 | `19e12d1`、`4fc8e6c` |
 | [C5.3 并发日志](#c5-用量与维护) | Windows 多进程共写时单文件不超过 8 MiB | `bae8208` |
 
-1. 优先核对服务端的两处差异。B2.1 手动压缩的各个入口应执行相同的队列检查，B5.2 远端能力标记应与提供方实际行为一致。
-2. 修复选区与定位。A2.2 忽略迟到的 Diff 响应时应保留当前选区，A5.2 引用重复文字后应跳回选中的位置。
-3. 继续按表中步骤核实 5 项疑点和 8 项人工验收。
+**人工验收进度 · 2027-01-02**　按[人工验收清单](feature-audit-manual-2027-01-01.md)的逐步勾选记录，8 项中有 6 项已全部通过。C1.3 只剩配对满 24 小时后用原浏览器复查授权到期。C5.2 待用同一通道的新版本验证检查更新、下载和重启。
+
+### 5 项疑点复核 · 2027-01-02
+
+5 项均已复现并修复。下方巡检表保留初查结论，便于对照原始复现步骤。
+
+Windows 上复测 `ice`、`ice-code-server`、`ice-desktop-composer`、`ice-desktop-transcript`，256 项通过、0 项失败、12 项默认跳过。全工作区格式检查与上述 4 个 crate 的编译检查、全目标 Clippy（`-D warnings`）通过。子代理时序使用模拟提供方，导入使用隔离会话库。本次未手动操作安装版 GUI 或调用真实模型。
+
+| 编号 | 复现现象 | 修复与验证范围 |
+|---|---|---|
+| A3.3 [暂存草稿](../crates/desktop-composer/src/stash.rs) | 已有输入时交换草稿会带走当前会话的 `/clear` 标记。 | 重置只对当前会话的下一次成功发送生效。用空草稿、已有输入和跨会话附件交换核对标记。 |
+| A4.3 [中文链接](../crates/desktop-transcript/src/transcript/prose.rs) | 裸链接 `https://example.org/图（旧）.html` 截止到“图”。 | 保留路径中的成对全角括号，排除正文的外层括号。核对链接目标和可见文字，另比较显式 Markdown 链接。 |
+| B3.3 [子代理回报](../crates/server/src/orchestration/delegation/tests.rs) | 子任务在主任务待审批时完成，通知被消费，审批通过后没有再次投递。 | 在原回合保留待投递状态。用测试提供方驱动实际回合循环，核对审批先于结果、结果只到达一次，回合结束后不重新启动。 |
+| C2.1 [历史导入](../crates/server/src/agent_sessions.rs) | 重置上下文或更换实例后，原会话会被识别为尚未导入。 | 优先查当前绑定，再核对原生导入首轮的实例、驱动和会话 ID。重复导入打开已有对话，不重绑、不覆盖后面的历史。 |
+| C4.1 [MCP 会话列表](../crates/server/src/mcp/threads/pages.rs) | 读完 A、B 后更新 C 让它置顶，旧偏移会再次返回 B、漏掉 C。 | `ice_thread_list` 的新游标固定首次查询的 ID 顺序，逐页复核可见性。只缓存 ID 和查询信息，每个服务最多 64 个游标，每个有效 5 分钟。 |
+
+MCP 调用方应沿用相同筛选条件，将 `nextCursor` 原样传给下一页的 `cursor`。遇到 `invalid_cursor` 时从第一页重新读取。兼容旧的数字偏移，但手动计算偏移无法固定顺序。这里的改动只涉及 MCP 会话列表，不改变单条会话的消息历史游标。
 
 ## 验证记录
+
+**B5.2 远端真机复测 · 2027-01-02**　Ubuntu 22.04 的隔离 Server 上，Claude Code 2.1.358 和 Pi 1.12.0 均使用 `deepseek-ai/DeepSeek-V4.1-Flash-1214`，权限设为监督模式。通过配对后的 WebSocket 读取会话并回复请求，未做客户端界面验收。
+
+- 修复前，两个提供方均将命令审批、文件变更审批和结构化提问报为不支持。两家的审批和 Claude 的提问共 5 条，均可回复，但 `responseCapability.providerSessionId` 与活动会话 ID 不一致。
+- 修复后，两家的三项标记均为真。分别批准写入临时文件并核对内容、拒绝命令、回答选项问题。Claude 使用 `AskUserQuestion`，Pi 通过临时扩展调用 `ctx.ui.select`。6 条请求均从新建的 WebSocket 读到相同请求和活动会话 ID，成功回复。三个回合均完成，待处理请求和活动会话均归零。
+- [能力回归测试](../crates/server/src/rpc/projection/active.rs)覆盖六种驱动的自定义实例。通用 ACP 支持权限请求，不声明结构化提问。排队后失效的 Fast 选项由 [B2.1 的队列校验](../crates/server/src/orchestration/delivery.rs#L1556)覆盖，恢复和手动发送都应失败并保留原消息。
+- Windows 全工作区测试 577 项通过、0 项失败、36 项默认忽略。另行启用其中的 Claude 并发审批和提问测试，结果通过。格式、全目标编译和 Clippy（`-D warnings`）均通过。
+
+**投递与队列复测**　Windows 上执行 `cargo test --locked --workspace --no-fail-fast -j 4 -- --test-threads=3`，576 项通过，0 项失败，36 项默认忽略。全工作区格式、全目标编译与 Clippy（`-D warnings`）均通过。覆盖 Desktop 模拟点击、远端回环权限和队首变更、重启恢复、停止期间与停止后到达的排队请求，以及手动压缩和模型选项复核。未调用真实模型。
 
 **整理提交时复测**　Windows 上执行 `cargo test --locked --workspace --no-fail-fast -j 3 -- --test-threads=3`，571 项通过，0 项失败，36 项默认忽略。格式检查、全工作区编译检查、全目标 Clippy（`-D warnings`）均通过。Claude 桥接脚本配合模拟 CLI 另跑 18 项，全部通过。
 
@@ -68,9 +95,11 @@ Codex 支持在当前轮次追加指令。队列中的消息也能转为追加�
 
 | 功能 | 结论 | 证据与边界 | 复测步骤和预期 |
 |---|---|---|---|
-| A2.1 Diff 范围与搜索 | 没问题 | [切换范围](../crates/desktop-panels/src/diff/review.rs#L142)和[匹配循环](../crates/desktop-panels/src/diff/review.rs#L747)覆盖路径及补丁正文。 | 切换提交、轮次，用中文、不同大小写的英文和文件名搜索，检查下一处匹配可回到首项。 |
-| A2.2 文件与 Diff 行批注 | 有问题 | [Diff 更新](../crates/desktop-panels/src/diff/review.rs#L122)在[检查请求编号](../crates/desktop-panels/src/diff/review.rs#L187)前清空行选区和锚点。普通文件另有[反向选择测试](../crates/desktop-panels/src/files.rs#L1547)。 | 延迟 A 的响应，切到 B，B 返回后选行，再放行 A。此时 B 的选区会丢失，应仍可生成 B 的批注。 |
+| A2.1 Diff 范围与搜索 | 没问题 | [切换范围](../crates/desktop-panels/src/diff/review.rs#L132)和[匹配循环](../crates/desktop-panels/src/diff/review.rs#L510)覆盖路径及补丁正文。 | 切换提交、轮次，用中文、不同大小写的英文和文件名搜索，检查下一处匹配可回到首项。 |
+| A2.2 文件与 Diff 行批注 | 有问题 | 巡检时[Diff 更新](../crates/desktop-panels/src/diff/review.rs#L112)在核对请求编号前清空了行选区和拖选起点。普通文件另有[反向选择测试](../crates/desktop-panels/src/files.rs#L1547)。 | 延迟 A 的响应，切到 B，在 B 上选行后再放行 A。应仍可生成 B 的批注，行号和内容与选区一致。 |
 | A2.3 终端复制、引用和重开 | 没问题 | [选中文字快照](../crates/desktop-terminal/src/grid.rs#L221)和[视图身份检查](../crates/desktop-terminal/src/lib.rs#L729)避免取到别的输出。 | 复制两行并加入草稿，继续产生输出后关闭再打开，引用应保持原文。 |
+
+**A2.2 后续修复 · 2027-01-02**　[回归用例](../crates/desktop-panels/src/diff/review.rs#L691)在拖选中和松手后分别送达过期响应，覆盖 Diff、提交历史、本地文件列表和文件补丁。修复前无法生成批注，修复后正向和反向选取都能保留当前文件的两行原文。[本地增量刷新](../crates/desktop-panels/src/diff.rs#L161)复用同一份补丁时保留选区。换文件或替换补丁后松手不会把旧选区带入新内容。
 
 ### A3 输入与草稿
 
@@ -95,8 +124,10 @@ Codex 支持在当前轮次追加指令。队列中的消息也能转为追加�
 | 功能 | 结论 | 证据与边界 | 复测步骤和预期 |
 |---|---|---|---|
 | A5.1 侧栏滚动与会话拖放 | 没问题 | [拖放区域](../crates/desktop-panels/src/sidebar/thread_row.rs#L471)与[交互测试](../crates/desktop-app/src/app/workbench/interaction_tests.rs#L6375)覆盖取消、重复拖放和保留草稿。 | 滚动后把同一会话拖入已有文字的输入框两次，仅出现一份引用。拖出取消时不切换会话。 |
-| A5.2 引用回复与原文定位 | 有问题 | [匹配算法](../crates/desktop-transcript/src/transcript/selection/geometry.rs#L127)只枚举非重叠的 `match_indices`，[回跳高亮](../crates/desktop-transcript/src/transcript/selection.rs#L318)依赖该结果。 | 在“哈哈哈”中选后两个字引用，点击回跳会定位前两个。应仅高亮第 2、3 个字。 |
+| A5.2 引用回复与原文定位 | 有问题 | 巡检时[匹配算法](../crates/desktop-transcript/src/transcript/selection/geometry.rs#L127)只枚举了互不重叠的匹配项，导致[回跳高亮](../crates/desktop-transcript/src/transcript/selection.rs#L319)遗漏原选区。 | 在“哈哈哈”中选后两个字引用，点击引用回跳，应仅高亮第 2、3 个字。 |
 | A5.3 主题、关于与许可证 | 没问题 | [许可证返回](../crates/desktop-settings/src/panels.rs#L573)和[远端跟随本机主题测试](../crates/desktop-app/src/app/workbench/interaction_tests.rs#L5470)覆盖这两条路径。 | 切换外观，打开远端，再从关于进入许可证并点击返回，应回到关于，主题不变。 |
+
+**A5.2 后续修复 · 2027-01-02**　[回归用例](../crates/desktop-transcript/src/transcript/selection/geometry.rs#L434)在“🦀哈哈哈！”中引用最后两个“哈”，生成并重新解析引用链接。修复前定位到前两个“哈”，修复后准确返回原选区。原位置仍有相同文字但后文改变时，能找回同一条回复中前后文都吻合的新位置。目标回复中找不到引文时，不会跳到其他回复。
 
 ## B 消息与提供方
 
@@ -106,15 +137,17 @@ Codex 支持在当前轮次追加指令。队列中的消息也能转为追加�
 |---|---|---|---|
 | B1.1 发送、编辑与移除排队项 | 没问题 | [队列交互](../crates/desktop-composer/src/queue.rs#L135)与[服务端约束](../crates/server/src/orchestration/delivery.rs#L284)核对附件、目标及发送状态。 | 连发带附件的消息，修改第二项、移除第三项。确认顺序和附件正确，发送中的项不可再改。 |
 | B1.2 立即发送与 Steering | 没问题 | Codex 的追加与回执见上。Claude 的[追加测试](../crates/providers/claude/src/fixtures/sidecar.test.mjs#L127)在新装和升级的托管脚本上均通过。 | 在活动轮次追加两次。应保持同一轮，按各自消息 ID 核对回执，不出现重复发送。 |
-| B1.3 停止当前轮与暂停队列 | 没问题 | [中断前记录暂停](../crates/server/src/orchestration.rs#L1178)，[自动推进](../crates/server/src/orchestration/delivery.rs#L541)检查暂停状态。手动停止回归测试通过。 | 排队两条后停止当前轮。确认两条继续等待，手动发送其中一条不会放行另一条。 |
+| B1.3 停止当前轮与暂停队列 | 没问题 | [中断前记录暂停](../crates/server/src/orchestration.rs)，[队列策略](../crates/delivery/src/queue.rs)在停止后阻止自动推进。 | 停止 A 后，B、C、D 继续等待。按当前规则，点 C 的“立即发送并恢复队列”后顺序为 C、B、D。 |
 
 ### B2 上下文与交互
 
 | 功能 | 结论 | 证据与边界 | 复测步骤和预期 |
 |---|---|---|---|
-| B2.1 占用显示与手动压缩 | 有问题 | Claude 托管脚本的 [`iceContextUsage` 测试](../crates/providers/claude/src/fixtures/sidecar.test.mjs#L286)已通过。手动压缩仍有独立路径差异，[普通发送](../crates/server/src/orchestration/delivery.rs#L77)会检查队列，[启动已编辑项](../crates/server/src/orchestration/delivery.rs#L564)没有同样检查。 | 在暂停的两项队列中把第二项改成无附件的 `/compact`，点立即发送。该入口也应拒绝越过第一项进行压缩。 |
-| B2.2 压缩中排队与恢复 | 没问题 | [标记目标轮次](../crates/server/src/orchestration/delivery.rs#L209)和[完成处理](../crates/server/src/orchestration.rs#L1795)覆盖最后一次压缩和暂停状态。 | 压缩中追加两条，重复发送完成事件，确认仅当前轮次收到且各一次。拒收时消息应保留。 |
+| B2.1 占用显示与手动压缩 | 有问题 | 巡检时 Claude 的 [`iceContextUsage` 测试](../crates/providers/claude/src/fixtures/sidecar.test.mjs#L286)通过。普通发送会检查队列，启动已编辑项曾漏检。[后续修复](message-delivery.md)已统一入口。 | 在暂停的两项队列中把第二项改成无附件的 `/compact`，编辑应被拒绝。旧数据中的同类命令也不能越过其他消息启动。 |
+| B2.2 压缩中排队与恢复 | 没问题 | [标记目标轮次](../crates/delivery/src/queue.rs)和[完成处理](../crates/server/src/orchestration.rs)覆盖最后一次压缩和暂停状态。 | 压缩中追加两条，重复发送完成事件，确认仅当前轮次收到且各一次。拒收时消息应保留。 |
 | B2.3 审批和用户问题 | 没问题 | [审批身份检查](../crates/server/src/orchestration.rs#L1213)与[问题映射](../crates/server/src/orchestration/delivery.rs#L660)区分所属任务。 | 同时产生主任务、子任务审批和问题，批准其中一项，其他项应保留。答题不应修改输入框草稿。 |
+
+**B2.1 后续修复 · 投递和暂停**　[独立的投递策略](../crates/delivery/src/lib.rs)统一处理普通发送、排队、追加、打断后发送以及恢复。恢复只处理待发项，不重新执行已停止的轮次。参见[状态变化和复测步骤](message-delivery.md)。
 
 ### B3 重试与后台任务
 
@@ -137,7 +170,7 @@ Codex 支持在当前轮次追加指令。队列中的消息也能转为追加�
 | 功能 | 结论 | 证据与边界 | 复测步骤和预期 |
 |---|---|---|---|
 | B5.1 通用 ACP 命令、模型及思考级别 | 没问题 | [早到的命令更新](../crates/providers/acp/src/lib.rs#L239)和[当前模型选项](../crates/providers/acp/src/session.rs#L203)均有处理。 | 先发命令更新再返回会话，核对两个菜单。切换模型后只应显示当前模型支持的选项。 |
-| B5.2 远端能力与模型选项 | 有问题 | [远端投影](../crates/server/src/rpc/projection/active.rs#L131)将命令、变更审批和结构化问题标记绑定 Codex。[Pi](../crates/providers/pi/src/ui.rs#L79) 和 [Claude](../crates/providers/claude/src/lib.rs#L350) 也有相关事件。 | 让 Pi 在监督模式触发编辑审批，对比实际事件和 `providerSessions[].capabilities`。另测排队后取消模型 Fast 支持，检查[恢复发送](../crates/server/src/orchestration/delivery.rs#L530)时是否复核选项。 |
+| B5.2 远端能力与模型选项 | 有问题 | 巡检时[远端投影](../crates/server/src/rpc/projection/active.rs#L136)仅为 Codex 声明命令审批、文件变更审批和结构化提问。[Pi](../crates/providers/pi/src/ui.rs#L79) 和 [Claude](../crates/providers/claude/src/lib.rs#L350) 也有相关事件。[已修复并复测](#验证记录)。 | 在监督模式触发审批和提问，对照 `providerSessions[].capabilities`，检查实时请求的会话 ID 与活动会话一致。另测排队后取消模型 Fast 支持，[恢复发送](../crates/server/src/orchestration/delivery.rs#L447)应拒绝不支持的选项并保留原消息。 |
 | B5.3 长等待与恢复提示 | 没问题 | [静默阈值](../crates/server/src/orchestration/progress.rs#L10)为普通等待 120 秒、工具 300 秒。[恢复路径](../crates/server/src/orchestration.rs#L1954)同步状态。 | 模拟长等待、审批、回复恢复，检查不重复警告、不擅自重发，恢复后远端提示消失。 |
 
 ## C 环境与会话

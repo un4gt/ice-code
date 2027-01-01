@@ -103,6 +103,8 @@ Web 根据 `fileAttachments.maxUploadBytes` 决定能否暂存普通文件。当
 
 ### 12　区分新追问、已排队的消息和队列管理
 
+**2027-01-01 更新**　以下是 12 月 18 日的巡检记录。Rust 服务端现已支持编辑、取消、启动指定消息和恢复队列，Desktop 已提供对应入口。新版 `queue.resume` 需带 `expectedRunId`，详见[投递规则与验收](message-delivery.md)。独立 Web 客户端需另行验证。
+
 Desktop 输入区将用户队列显示为编号和摘要，过滤系统消息。这个位置没有逐条提升按钮。Web 多了可操作的队列行。以下是 Web 和 Rust 的适配问题，不能把整组按钮当成 Desktop 已具备的能力。
 
 | 操作 | 当前行为 | 验收 |
