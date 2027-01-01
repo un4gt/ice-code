@@ -1306,6 +1306,12 @@ impl Settings {
                     .then_some(Message::RestoreDefaults),
                 )
                 .into()
+            } else if self.page == Page::Licenses {
+                style::control(common.back, ButtonStyle::Quiet)
+                    .icon(lucide::ARROW_LEFT)
+                    .size(ButtonSize::Sm)
+                    .on_press(Message::Page(Page::About))
+                    .into()
             } else {
                 Element::from(Space::new().width(0).height(0))
             },
