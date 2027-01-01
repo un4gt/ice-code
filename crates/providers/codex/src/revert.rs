@@ -3,6 +3,44 @@ use super::{Codex, Provider, ThreadRequest};
 use serde_json::{Value, json};
 use std::{collections::HashSet, io, path::Path};
 
+/// Holds the source writer from verification until the caller has durably
+/// recorded the intent. Dropping it without calling apply leaves history alone.
+pub struct PreparedRevert<'a> {
+    provider: &'a mut Codex,
+    native: &'a str,
+    history: Vec<String>,
+    keep: usize,
+}
+
+impl PreparedRevert<'_> {
+    pub fn original(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn retained(&self) -> &[String] {
+        &self.history[..self.keep]
+    }
+
+    pub async fn apply(self) -> io::Result<()> {
+        // The reply contains metadata only. Its empty turns array is not proof
+        // of an empty history. The caller must separately verify the result.
+        let reply: Value = self
+            .provider
+            .connection
+            .request(
+                "thread/revert",
+                json!({"threadId": self.native, "beforeTurnId": self.history[self.keep]}),
+            )
+            .await?;
+        if reply["thread"]["id"] != self.native {
+            return Err(io::Error::other(
+                "Codex did not confirm the requested conversation.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Codex {
     /// A metadata read does not load the thread or start its MCP servers.
     pub(super) async fn history_metadata(&mut self, native: &str) -> io::Result<Value> {
@@ -57,12 +95,70 @@ impl Codex {
         Ok(())
     }
 
-    /// Require the entire suffix, newest first, to agree with the user's confirmation.
-    /// A turn created outside Ice must never be silently removed.
-    pub async fn revert(&mut self, native: &str, turns: &[String]) -> io::Result<()> {
-        let before = turns
-            .first()
-            .ok_or_else(|| io::Error::other("Choose a Codex turn to revert."))?;
+    /// Only turn IDs are needed. Never hydrate full messages or tool output.
+    pub async fn rollback_history(&mut self, native: &str) -> io::Result<Vec<String>> {
+        let thread = self.history_metadata(native).await?;
+        if thread["id"] != native
+            || thread["historyMode"] != "paginated"
+            || !matches!(
+                thread["status"]["type"].as_str(),
+                Some("idle" | "notLoaded")
+            )
+        {
+            return Err(io::Error::other("Codex history is busy or unavailable."));
+        }
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Incomplete or changing Codex history.",
+            )
+        };
+        let mut history = Vec::new();
+        let mut cursor = None;
+        let mut visited = HashSet::new();
+        let mut seen = HashSet::new();
+        loop {
+            let page = self
+                .turns_page(native, "desc", "summary", 100, cursor.as_deref())
+                .await?;
+            let data = page["data"].as_array().ok_or_else(invalid)?;
+            for turn in data {
+                let id = turn["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(invalid)?;
+                if !matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                ) || !seen.insert(id.to_owned())
+                {
+                    return Err(invalid());
+                }
+                history.push(id.to_owned());
+            }
+            if page.get("nextCursor").is_some_and(Value::is_null) {
+                history.reverse();
+                return Ok(history);
+            }
+            let next = page["nextCursor"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            if data.is_empty() || !visited.insert(next.to_owned()) {
+                return Err(invalid());
+            }
+            cursor = Some(next.to_owned());
+        }
+    }
+
+    pub async fn prepare_revert<'a>(
+        &'a mut self,
+        native: &'a str,
+        turns: &[String],
+    ) -> io::Result<PreparedRevert<'a>> {
+        if turns.is_empty() {
+            return Err(io::Error::other("Choose a Codex turn to revert."));
+        }
         if !self.can_revert(native).await? {
             return Err(io::Error::other(
                 "This Codex conversation does not support reverting. Edit in a new conversation instead.",
@@ -70,23 +166,22 @@ impl Codex {
         }
         self.open_thread(ThreadRequest::Resume { thread_id: native })
             .await?;
-        self.verify_turn_suffix(native, turns).await?;
-        // Revert returns metadata only. Empty reply.turns is not an empty history.
-        let reply: Value = self
-            .connection
-            .request(
-                "thread/revert",
-                json!({
-                    "threadId":native, "beforeTurnId":before
-                }),
-            )
-            .await?;
-        if reply["thread"]["id"] != native {
+        let history = self.rollback_history(native).await?;
+        if !history.ends_with(turns) {
             return Err(io::Error::other(
-                "Codex did not confirm the requested conversation.",
+                "Codex history has changed. Refresh the conversation and select the message again.",
             ));
         }
-        Ok(())
+        Ok(PreparedRevert {
+            provider: self,
+            native,
+            keep: history.len() - turns.len(),
+            history,
+        })
+    }
+
+    pub async fn revert(&mut self, native: &str, turns: &[String]) -> io::Result<()> {
+        self.prepare_revert(native, turns).await?.apply().await
     }
 
     /// Mismatches are errors. Returns true if the verified suffix starts at the first turn.

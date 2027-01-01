@@ -102,6 +102,10 @@ pub(super) fn native_history(thread: &Thread) -> io::Result<(&str, Vec<String>)>
     if Uuid::parse_str(native).is_err() {
         return Err(missing_history());
     }
+    Ok((native, native_turn_ids(thread, native)))
+}
+
+pub(super) fn native_turn_ids(thread: &Thread, native: &str) -> Vec<String> {
     // A native fork keeps its parents' turn IDs. Those inherited turns must
     // also match Codex, but their original thread IDs can differ from ours.
     let mut turns = Vec::new();
@@ -125,7 +129,7 @@ pub(super) fn native_history(thread: &Thread) -> io::Result<(&str, Vec<String>)>
         }
     }
     turns.reverse();
-    Ok((native, turns))
+    turns
 }
 
 #[cfg(test)]

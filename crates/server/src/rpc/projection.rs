@@ -219,6 +219,7 @@ fn thread_header(thread: &Thread, catalogs: &ProviderCatalogs) -> Value {
         "activeProviderThreadId": thread.native_id, "forkedFrom": forked_from, "createdAt": thread.created_at,
         "importedFrom": thread.metadata.imported_from,
         "nativeHandoffId": thread.metadata.native_handoff_id,
+        "nativeRollbackPending": thread.rollback_pending(),
         "updatedAt": thread.updated_at, "archivedAt": thread.metadata.archived_at,
         "settledOverride": settled_override,
         "titleRegeneration":thread.metadata.title_regeneration,

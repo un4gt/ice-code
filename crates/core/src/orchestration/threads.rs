@@ -60,6 +60,22 @@ pub struct ThreadMetadata {
     /// Only the matching return request can end this external writing interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_handoff_id: Option<uuid::Uuid>,
+    /// The old runs stay intact until Codex confirms one of the two histories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_rollback: Option<Box<NativeRollback>>,
+    /// Remote viewers receive the read-only status without the recovery record.
+    #[serde(skip_serializing)]
+    pub remote_rollback_pending: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRollback {
+    pub target: crate::client::RollbackTarget,
+    pub native_id: String,
+    /// Fingerprints of the ordered native turn IDs, including any imported prefix.
+    pub original: String,
+    pub retained: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

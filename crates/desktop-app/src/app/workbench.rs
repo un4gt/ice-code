@@ -2367,15 +2367,15 @@ impl Workbench {
             .as_ref()
             .and_then(|id| state.workspace.threads.get(id))
             .map(std::sync::Arc::as_ref);
-        if thread.is_some_and(|thread| thread.metadata.native_handoff_id.is_some())
-            && matches!(
-                message,
-                composer::Message::Send
-                    | composer::Message::SendAlternate
-                    | composer::Message::SendQueued { .. }
-                    | composer::Message::CompactContext(_)
-            )
-        {
+        if thread.is_some_and(|thread| {
+            thread.rollback_pending() || thread.metadata.native_handoff_id.is_some()
+        }) && matches!(
+            message,
+            composer::Message::Send
+                | composer::Message::SendAlternate
+                | composer::Message::SendQueued { .. }
+                | composer::Message::CompactContext(_)
+        ) {
             return Action::Task(Task::none());
         }
         let service = state
@@ -3302,7 +3302,15 @@ impl Workbench {
                     dock = dock.push(child_waiting_banner(child, has_approval, cs));
                 }
             }
-            if let Some(handoff) = thread.and_then(|thread| thread.metadata.native_handoff_id) {
+            if thread.is_some_and(Thread::rollback_pending) {
+                dock = dock.push(
+                    style::ui_text(i18n::workbench().rollback_pending)
+                        .size(style::scaled(13.0))
+                        .color(cs.muted),
+                );
+            } else if let Some(handoff) =
+                thread.and_then(|thread| thread.metadata.native_handoff_id)
+            {
                 dock = dock.push(self.native_handoff_banner(state, handoff, cs));
             } else {
                 dock = dock.push(composer);

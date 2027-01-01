@@ -61,6 +61,7 @@ fn thread_header(header: &Value) -> io::Result<Thread> {
             "pin_order_key":header["pinOrderKey"],"active_order_key":header["activeOrderKey"],
             "imported_from":header["importedFrom"],
             "native_handoff_id":header["nativeHandoffId"],
+            "remote_rollback_pending":header["nativeRollbackPending"].as_bool().unwrap_or(false),
             "worktree_path":header["worktreePath"],
             "parent_thread":header["forkedFrom"]["threadId"],
             "snoozed_at":header["snoozedAt"],"snoozed_until":header["snoozedUntil"],
@@ -275,6 +276,11 @@ fn remote_shell_and_thread_projection_preserve_migration_origin_and_sidebar_orde
         .expect("test header")
         .remove("nativeHandoffId");
     thread_header(&header)?.ensure_native_writable()?;
+    header["nativeRollbackPending"] = json!(true);
+    let pending = projection(&json!({"thread":header,"runs":[],"messages":[]}))?;
+    assert!(pending.ensure_native_writable().is_err());
+    assert!(!pending.can_edit_history());
+    assert!(shell(&json!({"projects":[],"threads":[header]}))?.threads["copy"].rollback_pending());
     Ok(())
 }
 

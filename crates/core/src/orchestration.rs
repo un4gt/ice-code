@@ -26,8 +26,8 @@ pub use scheduled::{Schedule, ScheduledRunStatus, ScheduledTask, ScheduledTaskSe
 pub use side_chat::SideChat;
 pub use subagents::{Subagent, SubagentStatus, record_subagents};
 pub use threads::{
-    LastTitleRegeneration, NativeImport, ThreadHandoffState, ThreadImportSource, ThreadMetadata,
-    ThreadMutation, ThreadSection, TitleOutcome, TitleRegeneration,
+    LastTitleRegeneration, NativeImport, NativeRollback, ThreadHandoffState, ThreadImportSource,
+    ThreadMetadata, ThreadMutation, ThreadSection, TitleOutcome, TitleRegeneration,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -824,14 +824,25 @@ impl Thread {
         self.metadata.native_handoff_id.is_none() && self.idle_for_history()
     }
 
+    pub fn rollback_pending(&self) -> bool {
+        self.metadata.native_rollback.is_some() || self.metadata.remote_rollback_pending
+    }
+
     fn idle_for_history(&self) -> bool {
-        !self.is_side_chat()
+        !self.rollback_pending()
+            && !self.is_side_chat()
             && !self.is_subagent()
             && self.metadata.archived_at.is_none()
             && !self.runs.last().is_some_and(|run| run.status.is_active())
     }
 
     pub fn ensure_native_writable(&self) -> io::Result<()> {
+        if self.rollback_pending() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ICE Code must verify the pending Codex revert before writing to this conversation. Restore access to Codex and restart the server to retry.",
+            ));
+        }
         if self.metadata.native_handoff_id.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

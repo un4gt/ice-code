@@ -540,6 +540,7 @@ impl Orchestration {
         };
         if thread.metadata.queue_held
             || thread.metadata.native_handoff_id.is_some()
+            || thread.metadata.native_rollback.is_some()
             || thread.metadata.archived_at.is_some()
             || thread.runs.last().is_some_and(|run| run.status.is_active())
         {

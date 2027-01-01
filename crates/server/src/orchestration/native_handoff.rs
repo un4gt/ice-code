@@ -101,7 +101,10 @@ impl Orchestration {
         })
     }
 
-    fn finish_native_operation(&self, id: &str) -> io::Result<std::sync::MutexGuard<'_, Store>> {
+    pub(super) fn finish_native_operation(
+        &self,
+        id: &str,
+    ) -> io::Result<std::sync::MutexGuard<'_, Store>> {
         let mut store = self.lock()?;
         store.native_operations.remove(id);
         if store.shutting_down {

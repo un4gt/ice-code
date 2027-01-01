@@ -1,11 +1,26 @@
 //! Only an exact suffix of the active native conversation is reversible.
 //! The separate fork path can use portable history. Rollback never can.
-use super::{CODEX_INSTANCE, Orchestration, ProviderDriver};
+use super::{CODEX_INSTANCE, Orchestration, ProviderDriver, codex_export::native_turn_ids};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ice::{
     client::RollbackTarget,
-    orchestration::{SubagentStatus, Thread, Workspace, timestamp},
+    orchestration::{NativeRollback, SubagentStatus, Thread, Workspace, timestamp},
 };
+use ring::digest::{Context, SHA256};
 use std::{io, sync::Arc};
+
+mod recovery;
+
+// Keep metadata bounded even for long conversations. Length framing preserves
+// ID boundaries. Only ordered identifiers are hashed, never prompts or replies.
+fn fingerprint(turns: &[String]) -> String {
+    let mut hash = Context::new(&SHA256);
+    for turn in turns {
+        hash.update(&(turn.len() as u64).to_be_bytes());
+        hash.update(turn.as_bytes());
+    }
+    URL_SAFE_NO_PAD.encode(hash.finish())
+}
 
 pub(crate) fn first_candidate(thread: &Thread) -> usize {
     let reversible = thread
@@ -135,96 +150,87 @@ impl Orchestration {
         if let Some(idle) = idle {
             idle.close(id.to_owned(), "rollback").await;
         }
-        let result = async {
-            let mut provider = self.codex_for_project(&plan.project).await?;
-            let outcome = provider.revert(&plan.native, &plan.turns).await;
-            let _ = provider.shutdown().await;
-            outcome
+        let result = self.execute_rollback(id, target, &plan).await;
+        let store = self.finish_native_operation(id)?;
+        if store.pending_rollbacks.contains(id) {
+            tracing::warn!(thread_id = id, kind = ?result.as_ref().err().map(io::Error::kind), "Codex revert awaiting history verification");
+            return Err(io::Error::other(
+                "Could not verify or save this revert. Only this conversation is read-only. Check Codex and disk access, then restart this environment's server to verify its history.",
+            ));
+        }
+        result
+    }
+
+    async fn execute_rollback(
+        &self,
+        id: &str,
+        target: RollbackTarget,
+        plan: &Plan,
+    ) -> io::Result<u64> {
+        let mut provider = self.codex_for_project(&plan.project).await?;
+        let reply = async {
+            let prepared = provider.prepare_revert(&plan.native, &plan.turns).await?;
+            self.record_rollback(id, target, plan, prepared.original(), prepared.retained())?;
+            prepared.apply().await
         }
         .await;
-        let mut store = self.lock()?;
-        store.native_operations.remove(id);
-        if store.shutting_down {
-            self.changes.send_modify(|_| {});
+        // A timed-out connection may still have a request in flight. Stop the
+        // writer before looking at the durable result from a fresh connection.
+        let closed = provider.shutdown().await;
+        if !self.lock()?.pending_rollbacks.contains(id) {
+            // Preparation or the intent transaction failed before thread/revert.
+            reply?;
+            return Err(io::Error::other("No pending Codex revert was found."));
         }
-        result?;
-        let mut workspace = store.workspace.clone();
-        let thread = workspace.thread_mut(id)?;
-        thread.runs.truncate(plan.keep);
-        thread.updated_at = timestamp();
-        // Do not touch the checkout, native thread ID, sibling forks or attachment files.
-        self.commit(&mut store, workspace).map_err(|error| {
-            io::Error::other(format!("Codex reverted the conversation but ICE Code could not save its updated history. Do not send another message until it is synchronized. {error}"))
-        })
+        closed?;
+        if let Err(error) = &reply {
+            tracing::warn!(thread_id = id, kind = ?error.kind(), "verifying uncertain Codex revert");
+        }
+        match self.verify_rollback(id, false).await? {
+            recovery::Outcome::Reverted(sequence) => Ok(sequence),
+            recovery::Outcome::Unchanged => {
+                reply?;
+                Err(io::Error::other(
+                    "Codex kept the original history. No messages were removed.",
+                ))
+            }
+        }
+    }
+
+    fn record_rollback(
+        &self,
+        id: &str,
+        target: RollbackTarget,
+        plan: &Plan,
+        original: &[String],
+        retained: &[String],
+    ) -> io::Result<()> {
+        let mut store = self.lock()?;
+        if store.shutting_down || !store.native_operations.contains(id) {
+            return Err(io::Error::other(
+                "The revert was cancelled before changing Codex history.",
+            ));
+        }
+        let mut draft = store.workspace.clone();
+        let thread = draft.thread_mut(id)?;
+        if !original.ends_with(&native_turn_ids(thread, &plan.native)) {
+            return Err(io::Error::other(
+                "Earlier Codex turns no longer match this conversation. No messages were removed.",
+            ));
+        }
+        thread.metadata.native_rollback = Some(Box::new(NativeRollback {
+            target,
+            native_id: plan.native.clone(),
+            original: fingerprint(original),
+            retained: fingerprint(retained),
+        }));
+        // All original runs and attachments remain in the committed workspace.
+        self.commit_reserved(&mut store, draft, Some(id))?;
+        store.pending_rollbacks.insert(id.to_owned());
+        tracing::info!(thread_id = id, "recorded Codex revert intent");
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ice::orchestration::{ModelSelection, QueuedRun, RunStatus};
-
-    #[tokio::test]
-    async fn rollback_requires_the_confirmed_native_suffix_and_reserves_only_its_thread()
-    -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let service = Orchestration::open(temp.path())?;
-        let (target, _) = service.edit(|workspace| {
-            workspace.add_project("p".into(), temp.path().into(), "Test".into(), None)?;
-            let model = ModelSelection {
-                instance_id: CODEX_INSTANCE.into(),
-                model: "test".into(),
-            };
-            for id in ["t", "other"] {
-                workspace.open_thread(id.into(), "p".into(), id.into(), model.clone())?;
-            }
-            let thread = workspace.thread_mut("t")?;
-            thread.native_id = Some("native".into());
-            for id in ["one", "two"] {
-                thread.begin(id.into(), id.into(), None)?;
-                let run = thread
-                    .runs
-                    .last_mut()
-                    .ok_or_else(|| io::Error::other("missing run"))?;
-                run.provider_thread_id = thread.native_id.clone();
-                run.provider_turn_id = Some(id.into());
-                run.finish(RunStatus::Completed, None);
-            }
-            Ok(RollbackTarget {
-                before_run_id: thread.runs[0].id,
-                expected_last_run_id: thread.runs[1].id,
-            })
-        })?;
-        let mut workspace = service.read(Clone::clone)?;
-        assert_eq!(plan(&workspace, "t", target)?.turns, ["one", "two"]);
-        let thread = workspace.thread_mut("t")?;
-        thread.metadata.inherited_runs = 1;
-        assert!(plan(&workspace, "t", target).is_err());
-        let thread = workspace.thread_mut("t")?;
-        thread.metadata.inherited_runs = 0;
-        thread.queued.push(QueuedRun {
-            run: thread.runs[1].clone(),
-            fresh_context: false,
-        });
-        assert!(plan(&workspace, "t", target).is_err());
-        let thread = workspace.thread_mut("t")?;
-        thread.queued.clear();
-        thread.runs[1].provider_thread_id = Some("different".into());
-        assert!(plan(&workspace, "t", target).is_err());
-
-        service.lock()?.native_operations.insert("t".into());
-        let append =
-            |ws: &mut Workspace| ws.thread_mut("t")?.begin("new".into(), "new".into(), None);
-        assert!(service.edit(append).is_err());
-        service.edit(|ws| {
-            ws.thread_mut("other")?.title = "still editable".into();
-            Ok(())
-        })?;
-        service.lock()?.native_operations.remove("t");
-        service.edit(append)?;
-        assert!(service.rollback("t", target).await.is_err());
-        assert_eq!(service.read(|ws| ws.threads["t"].runs.len())?, 3);
-        service.shutdown().await;
-        Ok(())
-    }
-}
+mod tests;

@@ -272,7 +272,7 @@ impl Workbench {
                 && form.rollback_target(state).is_some();
             return overlay
                 .width(446.0)
-                .title(i18n::transcript().edit_from_here)
+                .title(wt.rollback.trim_end_matches('…'))
                 .description(wt.rollback_hint)
                 .footer_buttons(move |_| {
                     let cancel = style::control(common.cancel, ButtonStyle::Plain)

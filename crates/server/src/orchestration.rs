@@ -191,6 +191,9 @@ struct Store {
     project_mcp_env: HashMap<String, Arc<ice::provider::mcp_environment::McpEnvironment>>,
     active: HashMap<Uuid, ActiveRun>,
     native_operations: std::collections::HashSet<String>,
+    // Unlike active operations these may outlive a process. Never wait for
+    // an unresolved history conflict during shutdown.
+    pending_rollbacks: std::collections::HashSet<String>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
     idle_native: HashMap<String, native_sessions::LiveNative>,
     shutting_down: bool,
@@ -340,6 +343,12 @@ impl Orchestration {
             elapsed_ms = started.elapsed().as_millis(),
             "workspace loaded"
         );
+        let pending_rollbacks: std::collections::HashSet<_> = workspace
+            .threads
+            .summaries()
+            .filter(|thread| thread.metadata.native_rollback.is_some())
+            .map(|thread| thread.id.clone())
+            .collect();
         let result = Arc::new(Self {
             userdata: directory.to_owned(),
             config,
@@ -354,6 +363,7 @@ impl Orchestration {
                 database,
                 active: HashMap::new(),
                 native_operations: Default::default(),
+                pending_rollbacks: pending_rollbacks.clone(),
                 idle_codex: HashMap::new(),
                 idle_native: HashMap::new(),
                 shutting_down: false,
@@ -388,6 +398,7 @@ impl Orchestration {
             usage: crate::usage::Service::default(),
             session_candidates: Default::default(),
         });
+        result.recover_rollbacks(pending_rollbacks);
         result.start_scheduler();
         result.workflows.start(&result);
         result.start_pull_request_watches();
@@ -2001,14 +2012,30 @@ impl Orchestration {
         Ok(store)
     }
 
-    fn commit(&self, store: &mut Store, mut draft: Workspace) -> io::Result<u64> {
+    fn commit(&self, store: &mut Store, draft: Workspace) -> io::Result<u64> {
+        self.commit_reserved(store, draft, None)
+    }
+
+    fn commit_reserved(
+        &self,
+        store: &mut Store,
+        mut draft: Workspace,
+        owner: Option<&str>,
+    ) -> io::Result<u64> {
         // Native rollback and handoff run outside the mutex. Reserve only their thread.
-        for id in &store.native_operations {
+        for id in store
+            .native_operations
+            .iter()
+            .chain(&store.pending_rollbacks)
+        {
+            if owner == Some(id.as_str()) {
+                continue;
+            }
             if !store
                 .workspace
                 .threads
-                .get(id)
-                .zip(draft.threads.get(id))
+                .summary(id)
+                .zip(draft.threads.summary(id))
                 .is_some_and(|(old, next)| Arc::ptr_eq(old, next))
             {
                 return Err(io::Error::other(
