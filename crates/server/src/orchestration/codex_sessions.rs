@@ -27,13 +27,23 @@ pub(super) struct Idle {
 }
 
 impl Idle {
-    pub(super) async fn close(self) {
-        let _ = self.take().shutdown().await;
+    pub(super) async fn close(self, thread_id: String, reason: &'static str) {
+        let owner = self.run_id;
+        close_codex(self.take(), &thread_id, owner, reason).await;
     }
 
     pub(super) fn take(self) -> Codex {
         self.timer.abort();
         self.codex
+    }
+}
+
+// Timer and eviction tasks do not inherit the span of the turn that parked the process.
+#[tracing::instrument(name = "provider_close", skip_all, fields(driver = "codex", %thread_id, %run_id, %reason))]
+async fn close_codex(codex: Codex, thread_id: &str, run_id: Uuid, reason: &'static str) {
+    tracing::info!("closing provider session");
+    if let Err(error) = codex.shutdown().await {
+        tracing::warn!(kind = ?error.kind(), os_error = error.raw_os_error(), "provider shutdown failed");
     }
 }
 
@@ -107,12 +117,15 @@ impl Orchestration {
             .and_then(|model| model.fast_service_tier.clone());
         let outcome = self.run(&mut codex, &native_id, job, stop, commands).await;
         drop(grant);
-        let mut connection = Some(codex);
-        if matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted)) {
-            self.park_provider(job, &mut connection, environment, revision);
-        }
-        if let Some(codex) = connection {
-            let _ = codex.shutdown().await;
+        let closing = match &outcome {
+            Ok(TurnStatus::Completed | TurnStatus::Interrupted) => {
+                self.park_provider(job, codex, environment, revision)
+            }
+            Ok(_) => Some((codex, "run_failed")),
+            Err(_) => Some((codex, "run_error")),
+        };
+        if let Some((codex, reason)) = closing {
+            close_codex(codex, &job.thread_id, job.id, reason).await;
         }
         outcome
     }
@@ -133,12 +146,20 @@ impl Orchestration {
         let idle = self.lock()?.idle_codex.remove(&job.thread_id);
         let servers = crate::mcp::configuration::effective(self, &job.project_id)?;
         if let Some(idle) = idle {
-            let expired = idle.deadline <= Instant::now()
-                || idle.environment.as_deref() != environment
-                || idle.discovery_revision != crate::provider::discovery::revision();
+            let owner = idle.run_id;
+            let expired = if idle.deadline <= Instant::now() {
+                Some("idle_timeout")
+            } else if idle.environment.as_deref() != environment
+                || idle.discovery_revision != crate::provider::discovery::revision()
+            {
+                Some("configuration_changed")
+            } else if job.native_id.is_none() {
+                Some("session_reset")
+            } else {
+                None
+            };
             let mut codex = idle.take();
-            if !expired
-                && job.native_id.is_some()
+            if expired.is_none()
                 && let Some(grant) = grant
                 && let Ok(Ok(native_id)) = timeout(REATTACH_TIMEOUT, async {
                     codex.detach_thread().await?;
@@ -158,10 +179,17 @@ impl Orchestration {
                 })
                 .await
             {
+                tracing::info!(previous_run_id = %owner, "reused Codex app-server");
                 return Ok((codex, native_id));
             }
             // The next turn has not been submitted, so a fresh connection can safely resume it.
-            let _ = codex.shutdown().await;
+            close_codex(
+                codex,
+                &job.thread_id,
+                owner,
+                expired.unwrap_or("reattach_failed"),
+            )
+            .await;
         }
         let mut codex = self
             .connect_project_codex(&self.codex_executable(), environment)
@@ -177,7 +205,7 @@ impl Orchestration {
         match codex.open_thread(request()).await {
             Ok(id) => Ok((codex, id)),
             Err(error) => {
-                let _ = codex.shutdown().await;
+                close_codex(codex, &job.thread_id, job.id, "open_failed").await;
                 Err(error)
             }
         }
@@ -186,25 +214,22 @@ impl Orchestration {
     fn park_provider(
         self: &Arc<Self>,
         job: &Job,
-        connection: &mut Option<Codex>,
+        codex: Codex,
         environment: Option<Arc<McpEnvironment>>,
         discovery_revision: u64,
-    ) {
+    ) -> Option<(Codex, &'static str)> {
         let Ok(mut store) = self.lock() else {
-            return;
+            return Some((codex, "store_unavailable"));
         };
-        if store.shutting_down
-            || store
-                .workspace
-                .threads
-                .get(&job.thread_id)
-                .is_none_or(|thread| thread.metadata.archived_at.is_some())
-        {
-            return;
+        if store.shutting_down {
+            return Some((codex, "server_shutdown"));
         }
-        let Some(codex) = connection.take() else {
-            return;
+        let Some(thread) = store.workspace.threads.get(&job.thread_id) else {
+            return Some((codex, "thread_deleted"));
         };
+        if thread.metadata.archived_at.is_some() {
+            return Some((codex, "thread_archived"));
+        }
         self.keep_codex(
             &mut store,
             &job.thread_id,
@@ -213,6 +238,7 @@ impl Orchestration {
             environment,
             discovery_revision,
         );
+        None
     }
 
     pub(super) fn keep_codex(
@@ -225,6 +251,7 @@ impl Orchestration {
         discovery_revision: u64,
     ) {
         let deadline = Instant::now() + IDLE_TIMEOUT;
+        tracing::info!(thread_id, %run_id, idle_timeout_secs = IDLE_TIMEOUT.as_secs(), "parked Codex session");
         let service = Arc::downgrade(self);
         let id = thread_id.to_owned();
         let timer = self
@@ -244,7 +271,8 @@ impl Orchestration {
                     }
                 });
                 if let Some(idle) = idle {
-                    let _ = idle.codex.shutdown().await;
+                    // Do not abort the timer from within its own shutdown future.
+                    close_codex(idle.codex, &id, run_id, "idle_timeout").await;
                 }
             })
             .abort_handle();
@@ -259,7 +287,8 @@ impl Orchestration {
                 timer,
             },
         ) {
-            self.runtime.spawn(previous.close());
+            self.runtime
+                .spawn(previous.close(thread_id.to_owned(), "replaced"));
         }
     }
 }

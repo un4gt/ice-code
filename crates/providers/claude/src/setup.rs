@@ -4,14 +4,14 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
     time::Duration,
 };
 
-use ice::http::{Client, Options, Response};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context, SHA256};
 use tokio::time::{sleep, timeout};
 
-use super::{Config, discovery, locate_node, locate_sidecar};
+use super::{Config, Sidecar, discovery, locate_node, locate_sidecar};
 
 pub use ice::provider::claude::SETUP_REQUIRED as REQUIRED;
 pub const INSTALLING: &str = "Installing Claude runtime…";
@@ -21,43 +21,113 @@ pub enum Status {
     Failed(&'static str),
 }
 
-const REVISION: &str = "e6229bed300d9af52c6aac9e7aefd9352ebaf19c";
-const FILES: &[(&str, &str)] = &[
-    (
-        "sidecar.mjs",
-        "fb25beeec63d9d3a784c8858c5d5bb737fde9cf0186f44bc390c298c92144ae3",
-    ),
-    (
-        "sdk.mjs",
-        "c6e0f0c1df499851b5ef5fee493c7d43db414577e4892f88984170eb4185db89",
-    ),
-    (
-        "input.mjs",
-        "9ed9c2ae3cf7676329781912218fe69106067fb8f1e78b76fffcc2028fdb08c7",
-    ),
-    (
-        "package.json",
-        "0125cb47cae98fd4ae5be8219fa24280d944edbd5135fedf9ab4757df7fd0011",
-    ),
+// Old hosts installed the same locked SDK under the source commit ID.
+const LEGACY_RUNTIME: &str = "e6229bed300d9af52c6aac9e7aefd9352ebaf19c";
+const PACKAGE: (&str, &str) = ("package.json", include_str!("sidecar/package.json"));
+const MANIFESTS: &[(&str, &str)] = &[
+    PACKAGE,
     (
         "package-lock.json",
-        "f46f573c456bc13d80c40cd66ccdde69c90beb53e8327e561b7707aef29e1f1b",
+        include_str!("sidecar/package-lock.json"),
     ),
 ];
+const BRIDGE: &[(&str, &str)] = &[
+    PACKAGE,
+    ("sidecar.mjs", include_str!("sidecar/sidecar.mjs")),
+    ("sdk.mjs", include_str!("sidecar/sdk.mjs")),
+    ("input.mjs", include_str!("sidecar/input.mjs")),
+];
 
-pub(super) fn installed(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(REVISION);
-    runtime_complete(&dir).then(|| dir.join("sidecar.mjs"))
+// Keep script updates independent of npm, including when Desktop and Server
+// run different builds against the same installation.
+static SDK_DIR: LazyLock<String> = LazyLock::new(|| format!("sdk-{}", revision(MANIFESTS)));
+static BRIDGE_DIR: LazyLock<String> = LazyLock::new(|| format!("bridge-{}", revision(BRIDGE)));
+
+fn revision(files: &[(&str, &str)]) -> String {
+    let mut hash = Context::new(&SHA256);
+    for (name, source) in files {
+        hash.update(name.as_bytes());
+        hash.update(&[0]);
+        hash.update(source.replace("\r\n", "\n").as_bytes());
+        hash.update(&[0]);
+    }
+    hash.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-fn runtime_complete(dir: &Path) -> bool {
+fn matches_files(dir: &Path, files: &[(&str, &str)]) -> bool {
+    files.iter().all(|(name, source)| {
+        fs::read_to_string(dir.join(name)).is_ok_and(|data| data.lines().eq(source.lines()))
+    })
+}
+
+pub(super) fn write_scripts(dir: &Path) -> io::Result<()> {
+    for (name, source) in BRIDGE {
+        fs::write(dir.join(name), source)?;
+    }
+    Ok(())
+}
+
+fn sdk_directory(root: &Path) -> Option<PathBuf> {
+    [root.join(&*SDK_DIR), root.join(LEGACY_RUNTIME)]
+        .into_iter()
+        .find(|dir| sdk_ready(dir))
+}
+
+fn sdk_ready(dir: &Path) -> bool {
     let sdk = dir.join("node_modules/@anthropic-ai/claude-agent-sdk");
-    FILES.iter().all(|(name, _)| dir.join(name).is_file())
-        && sdk.join("sdk.mjs").is_file()
+    sdk.join("sdk.mjs").is_file()
+        && matches_files(dir, MANIFESTS)
         && fs::read(sdk.join("package.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|manifest| manifest["version"] == super::protocol::SDK_VERSION)
+}
+
+fn install_lock(root: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("install.lock"))
+}
+
+pub(super) fn installed(root: &Path) -> Option<Sidecar> {
+    let sdk = sdk_directory(root)?;
+    let target = sdk.join(&*BRIDGE_DIR);
+    if matches_files(&target, BRIDGE) {
+        return Some(Sidecar::Script(target.join("sidecar.mjs")));
+    }
+    // Already enabled instances may be probed without going through setup.
+    // A busy or read-only SDK still works with a temporary copy of the scripts.
+    if let Ok(lock) = install_lock(root)
+        && lock.try_lock().is_ok()
+        && publish_bridge(&sdk).is_ok()
+    {
+        return Some(Sidecar::Script(target.join("sidecar.mjs")));
+    }
+    Some(Sidecar::Embedded {
+        sdk_entry: sdk.join("package.json"),
+    })
+}
+
+fn publish_bridge(sdk: &Path) -> io::Result<()> {
+    let target = sdk.join(&*BRIDGE_DIR);
+    if matches_files(&target, BRIDGE) {
+        return Ok(());
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".bridge-")
+        .tempdir_in(sdk)?;
+    write_scripts(stage.path())?;
+    if target.exists() {
+        let retired = tempfile::tempdir_in(sdk)?;
+        fs::rename(&target, retired.path().join("old"))?;
+    }
+    fs::rename(stage.path(), target)
 }
 
 pub fn needed(config: &Config) -> bool {
@@ -93,12 +163,7 @@ fn record(log: &mut File, message: &str) {
 
 pub async fn install(config: &Config, root: &Path) -> Result<(), &'static str> {
     fs::create_dir_all(root).map_err(|_| STORAGE)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join("install.lock"))
-        .map_err(|_| STORAGE)?;
+    let lock = install_lock(root).map_err(|_| STORAGE)?;
     // Desktop and Server may share an environment. The OS releases the lock after a crash.
     loop {
         match lock.try_lock() {
@@ -107,8 +172,8 @@ pub async fn install(config: &Config, root: &Path) -> Result<(), &'static str> {
             Err(TryLockError::Error(_)) => return Err(STORAGE),
         }
     }
-    if installed(root).is_some() {
-        return Ok(());
+    if let Some(sdk) = sdk_directory(root) {
+        return publish_bridge(&sdk).map_err(|_| STORAGE);
     }
     let mut log = File::create(root.join("install.log")).map_err(|_| STORAGE)?;
     match prepare(config, root, &mut log).await {
@@ -148,13 +213,16 @@ async fn prepare(config: &Config, root: &Path, log: &mut File) -> Result<(), Set
     let stage = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(root)?;
-    record(log, "Downloading and verifying the bridge");
-    download(stage.path()).await.map_err(explain(
-        "Could not download the Claude runtime. Check your connection and retry.",
-    ))?;
+    record(
+        log,
+        "Preparing the bundled Claude bridge and dependency lock",
+    );
+    for (name, source) in MANIFESTS {
+        fs::write(stage.path().join(name), source)?;
+    }
     let node = locate_node(
         config,
-        &stage.path().join("sidecar.mjs"),
+        &stage.path().join("package.json"),
         stage.path(),
         &mut npm,
     )
@@ -199,13 +267,14 @@ async fn prepare(config: &Config, root: &Path, log: &mut File) -> Result<(), Set
             });
         }
     }
-    if !runtime_complete(stage.path()) {
+    if !sdk_ready(stage.path()) {
         return Err(SetupError {
             advice: "The Claude runtime is incomplete. Retry setup.",
-            cause: io::Error::other("Missing bridge files or expected SDK version"),
+            cause: io::Error::other("Missing dependency files or expected SDK version"),
         });
     }
-    let target = root.join(REVISION);
+    publish_bridge(stage.path())?;
+    let target = root.join(&*SDK_DIR);
     if target.exists() {
         // Only retire an incomplete revision after its replacement is ready.
         let retired = tempfile::tempdir_in(root)?;
@@ -244,51 +313,12 @@ fn npm_command(npm: &discovery::Executable, node: &Path) -> io::Result<tokio::pr
     Ok(cmd)
 }
 
-async fn download(dir: &Path) -> io::Result<()> {
-    let client = Client::new(Options {
-        https_only: true,
-        follow_redirects: true,
-        use_env_proxy: true,
-        timeout: Some(Duration::from_secs(30)),
-        ..Default::default()
-    })?;
-    for &(name, checksum) in FILES {
-        let url = format!(
-            "https://raw.githubusercontent.com/un4gt/ice-code/{REVISION}/crates/server/src/provider/claude/sidecar/{name}"
-        );
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .and_then(Response::error_for_status)?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > 256 * 1024 {
-                return Err(io::Error::other(format!("{name} exceeds download limit")));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let hash: String = digest(&SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if hash != checksum {
-            return Err(io::Error::other(format!(
-                "{name} failed SHA-256 verification"
-            )));
-        }
-        tokio::fs::write(dir.join(name), bytes).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn missing_cli_fails_before_download_and_releases_install_lock() -> io::Result<()> {
+    async fn missing_cli_fails_before_npm_and_releases_install_lock() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("runtime");
         let config = Config {
@@ -303,14 +333,67 @@ mod tests {
             );
             let log = fs::read_to_string(root.join("install.log"))?;
             assert!(log.contains("missing-cli"));
-            assert!(!log.contains("Downloading"));
+            assert!(!log.contains("Installing locked SDK"));
             assert!(installed(&root).is_none());
         }
         Ok(())
     }
 
+    #[test]
+    fn existing_sdk_upgrades_only_the_bridge_and_keeps_overrides() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let legacy = root.join(LEGACY_RUNTIME);
+        let sdk = legacy.join("node_modules/@anthropic-ai/claude-agent-sdk");
+        fs::create_dir_all(&sdk)?;
+        for (name, source) in MANIFESTS {
+            fs::write(legacy.join(name), source.replace("\r\n", "\n"))?;
+        }
+        fs::write(sdk.join("sdk.mjs"), "// existing SDK")?;
+        fs::write(
+            sdk.join("package.json"),
+            serde_json::json!({"version": super::super::protocol::SDK_VERSION}).to_string(),
+        )?;
+        let old = legacy.join("sidecar.mjs");
+        fs::write(&old, "// old bridge")?;
+        let mut config = Config {
+            managed_runtime: Some(root.into()),
+            sidecar_path: Some(old.clone()),
+            ..Config::default()
+        };
+        let resources = root.join("resources");
+        let target = legacy.join(&*BRIDGE_DIR);
+        assert_eq!(
+            locate_sidecar(&config, &resources)?,
+            Sidecar::Script(old.clone())
+        );
+        assert!(!target.exists());
+        config.sidecar_path = None;
+        let lock = install_lock(root)?;
+        lock.lock()?;
+        assert_eq!(
+            locate_sidecar(&config, &resources)?,
+            Sidecar::Embedded {
+                sdk_entry: legacy.join("package.json")
+            }
+        );
+        drop(lock);
+
+        let current = Sidecar::Script(target.join("sidecar.mjs"));
+        assert_eq!(locate_sidecar(&config, &resources)?, current);
+        assert!(matches_files(&target, BRIDGE));
+        fs::write(target.join("sdk.mjs"), "// stale")?;
+        assert_eq!(locate_sidecar(&config, &resources)?, current);
+        assert!(matches_files(&target, BRIDGE));
+        assert_eq!(fs::read_to_string(&old)?, "// old bridge");
+        assert_eq!(fs::read_to_string(sdk.join("sdk.mjs"))?, "// existing SDK");
+        fs::write(legacy.join("package-lock.json"), "{}")?;
+        assert!(installed(root).is_none());
+        Ok(())
+    }
+
     #[tokio::test]
-    #[ignore = "downloads the locked Claude runtime and needs Node and npm"]
+    #[ignore = "installs the locked Claude SDK and needs Node and npm"]
     async fn concurrent_install_then_probe_with_fixture_cli() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("Claude runtime");
@@ -319,11 +402,9 @@ mod tests {
             claude_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/cli.mjs")),
             ..Config::default()
         };
-        fs::create_dir_all(root.join(REVISION))?;
-        fs::write(
-            root.join(REVISION).join("sidecar.mjs"),
-            "// partial install",
-        )?;
+        let sdk = root.join(&*SDK_DIR);
+        fs::create_dir_all(&sdk)?;
+        fs::write(sdk.join("sidecar.mjs"), "// partial install")?;
         assert!(installed(&root).is_none());
         let (first, second) = tokio::join!(install(&config, &root), install(&config, &root));
         first.and(second).map_err(|reason| {
@@ -332,14 +413,24 @@ mod tests {
                 fs::read_to_string(root.join("install.log")).unwrap_or_default()
             ))
         })?;
+        let entry = sdk.join(&*BRIDGE_DIR).join("sidecar.mjs");
         assert_eq!(
             locate_sidecar(&config, dir.path())?,
-            root.join(REVISION).join("sidecar.mjs")
+            Sidecar::Script(entry.clone())
         );
         let mut runtime = ice::provider::ProviderRuntime::default();
         let models = crate::Claude::probe(&config, dir.path(), &mut runtime).await?;
         assert_eq!(runtime.version.as_deref(), Some("2.1.321"));
         assert!(!models.is_empty());
+        // Exercise the actual installed files without the host's temporary fallback.
+        let status = ice_provider::command::configured(std::ffi::OsStr::new("node"))?
+            .arg("--test")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/sidecar.test.mjs"))
+            .env("ICE_CLAUDE_TEST_SIDECAR", entry)
+            .env_remove("ICE_CLAUDE_SDK_ENTRY")
+            .status()
+            .await?;
+        assert!(status.success(), "installed bridge tests failed: {status}");
         Ok(())
     }
 }

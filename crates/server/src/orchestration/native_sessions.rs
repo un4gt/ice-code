@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Job, Orchestration, RunControl, Store};
 use crate::provider::{
-    Provider, ProviderEvent, ThreadRequest, TurnStatus,
+    ProviderEvent, ThreadRequest, TurnStatus,
     native::Connected,
     registry::{self, ProviderDriver, ProviderInstanceConfig},
 };
@@ -31,7 +31,7 @@ impl Drop for IdleTimer {
     }
 }
 
-pub(super) struct LiveAcp {
+pub(super) struct LiveNative {
     servers: std::collections::BTreeMap<String, serde_json::Value>,
     mcp_grant: Option<crate::mcp::Grant>,
     connection: IdleConnection,
@@ -55,10 +55,16 @@ impl IdleConnection {
         self.worker.await.map_err(io::Error::other)?
     }
 }
-impl LiveAcp {
-    pub(super) async fn close(self) {
-        if let Ok(mut connection) = self.connection.take().await {
-            let _ = connection.close().await;
+impl LiveNative {
+    #[tracing::instrument(name = "provider_close", skip_all, fields(driver = ?self.configuration.driver, %thread_id, run_id = %self.run_id, %reason))]
+    pub(super) async fn close(self, thread_id: String, reason: &'static str) {
+        tracing::info!("releasing parked provider session");
+        let result = match self.connection.take().await {
+            Ok(mut connection) => connection.close().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(kind = ?error.kind(), os_error = error.raw_os_error(), "parked provider disconnected or failed to close");
         }
     }
 }
@@ -88,7 +94,7 @@ impl Orchestration {
             );
             configuration.instance_settings = Some(settings);
         }
-        let mut live = self.lock()?.idle_acp.remove(&job.thread_id);
+        let mut live = self.lock()?.idle_native.remove(&job.thread_id);
         let mut servers = crate::mcp::configuration::effective(self, &job.project_id)?;
         let wants_mcp = matches!(
             configuration.driver,
@@ -103,7 +109,7 @@ impl Orchestration {
             ProviderDriver::Acp | ProviderDriver::Antigravity
         );
         let grant = if wants_mcp {
-            let reused = if is_acp
+            let reused = if (is_acp || configuration.driver == ProviderDriver::Claude)
                 && let Some(parked) = live.as_mut()
                 && job.native_id.as_deref() == Some(&parked.native_id)
                 && job.directory == parked.directory
@@ -149,24 +155,24 @@ impl Orchestration {
             result = self.open_native(job, &configuration, live, &servers) => result?,
         };
         let outcome = if job.continuation {
-            let Connected::Acp(acp) = &mut connection else {
-                return Err(io::Error::other("Background session is unavailable"));
+            let turn = match &mut connection {
+                Connected::Acp(acp) => acp.continue_wake(job.options.permissions)?,
+                Connected::Claude(claude) => claude.continue_wake(&job.model)?,
+                _ => return Err(io::Error::other("Background session is unavailable")),
             };
-            let turn = acp.continue_wake(job.options.permissions)?;
+            let provider = connection.provider();
             self.edit(|workspace| {
                 let thread = workspace.thread_mut(&job.thread_id)?;
-                super::start_provider_turn(thread, acp.as_ref(), &turn)
+                super::start_provider_turn(thread, provider, &turn)
             })?;
-            self.observe_turn(acp.as_mut(), turn, job, stop, commands)
-                .await
+            self.observe_turn(provider, turn, job, stop, commands).await
         } else {
             self.run(connection.provider(), &native_id, job, stop, commands)
                 .await
         };
-        if matches!(
-            configuration.driver,
-            ProviderDriver::Acp | ProviderDriver::Antigravity
-        ) && matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted))
+        let has_daemons = connection.provider().has_running_background_commands();
+        if (is_acp || has_daemons)
+            && matches!(outcome, Ok(TurnStatus::Completed | TurnStatus::Interrupted))
         {
             let mut store = self.lock()?;
             if !store.shutting_down
@@ -174,17 +180,23 @@ impl Orchestration {
                     .workspace
                     .threads
                     .get(&job.thread_id)
-                    .is_some_and(|thread| thread.metadata.archived_at.is_none())
+                    .is_some_and(|thread| {
+                        thread.metadata.archived_at.is_none()
+                            && thread.model.instance_id == job.instance_id
+                            && thread.native_id.as_deref() == Some(&native_id)
+                    })
             {
-                let has_daemons = connection.provider().has_running_background_commands();
-                let connection = self.listen_acp(
+                let connection = self.listen_native(
                     connection,
                     job,
-                    configuration.driver == ProviderDriver::Antigravity,
+                    matches!(
+                        configuration.driver,
+                        ProviderDriver::Antigravity | ProviderDriver::Claude
+                    ),
                 );
-                if let Some(previous) = store.idle_acp.insert(
+                if let Some(previous) = store.idle_native.insert(
                     job.thread_id.clone(),
-                    LiveAcp {
+                    LiveNative {
                         servers,
                         mcp_grant: grant,
                         connection,
@@ -196,9 +208,14 @@ impl Orchestration {
                         idle: None,
                     },
                 ) {
-                    self.runtime.spawn(previous.close());
+                    self.runtime
+                        .spawn(previous.close(job.thread_id.clone(), "replaced"));
                 }
-                self.update_acp_idle(&mut store, &job.thread_id, job.id, has_daemons);
+                if is_acp {
+                    self.update_acp_idle(&mut store, &job.thread_id, job.id, has_daemons);
+                } else {
+                    tracing::info!("keeping Claude session for background commands");
+                }
                 return outcome;
             }
         }
@@ -216,7 +233,7 @@ impl Orchestration {
         has_daemons: bool,
     ) {
         let Some(live) = store
-            .idle_acp
+            .idle_native
             .get_mut(thread)
             .filter(|live| live.run_id == owner)
         else {
@@ -224,28 +241,28 @@ impl Orchestration {
         };
         if has_daemons {
             live.idle = None;
-            tracing::debug!(run_id = %owner, "keeping ACP session for background commands");
+            tracing::info!(thread_id = thread, run_id = %owner, "keeping ACP session for background commands");
             return;
         }
         if live.idle.is_some() {
             return;
         }
         let since = Instant::now();
+        tracing::info!(thread_id = thread, run_id = %owner, idle_timeout_secs = IDLE_ACP_TIMEOUT.as_secs(), "parked ACP session");
         let service = Arc::downgrade(self);
         let id = thread.to_owned();
         let task = self.runtime.spawn(async move {
             sleep_until(since + IDLE_ACP_TIMEOUT).await;
             let expired = service.upgrade().and_then(|service| {
                 let mut store = service.lock().ok()?;
-                let live = store.idle_acp.get(&id)?;
+                let live = store.idle_native.get(&id)?;
                 if live.run_id != owner || live.idle.as_ref()?.since != since {
                     return None;
                 }
-                store.idle_acp.remove(&id)
+                store.idle_native.remove(&id)
             });
             if let Some(live) = expired {
-                tracing::debug!(run_id = %owner, "closing idle ACP session after timeout");
-                live.close().await;
+                live.close(id, "idle_timeout").await;
             }
         });
         live.idle = Some(IdleTimer {
@@ -256,7 +273,7 @@ impl Orchestration {
         // Only idle sessions count towards the cache limit. Each transition
         // into the cache can add at most one entry.
         let idle = store
-            .idle_acp
+            .idle_native
             .iter()
             .filter_map(|(id, live)| live.idle.as_ref().map(|timer| (id, timer.since)));
         if idle.clone().count() <= MAX_IDLE_ACP {
@@ -266,13 +283,14 @@ impl Orchestration {
             .filter(|(id, _)| id.as_str() != thread)
             .min_by_key(|(_, since)| *since)
             .map(|(id, _)| id.clone());
-        if let Some(evicted) = oldest.and_then(|id| store.idle_acp.remove(&id)) {
-            tracing::debug!(run_id = %evicted.run_id, "evicting idle ACP session at capacity");
-            self.runtime.spawn(evicted.close());
+        if let Some(id) = oldest
+            && let Some(evicted) = store.idle_native.remove(&id)
+        {
+            self.runtime.spawn(evicted.close(id, "capacity"));
         }
     }
 
-    fn listen_acp(
+    fn listen_native(
         self: &Arc<Self>,
         mut connection: Connected,
         job: &Job,
@@ -285,21 +303,34 @@ impl Orchestration {
         let mut changes = self.changes.subscribe();
         let (take, mut requested) = tokio::sync::oneshot::channel();
         let listen = async move {
-            let Connected::Acp(acp) = &mut connection else {
-                return Err(io::Error::other("Expected an ACP session"));
-            };
-            let mut has_daemons = acp.has_running_background_commands();
+            let mut has_daemons = connection.provider().has_running_background_commands();
+            let mut retire = None;
             'listen: loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = &mut requested => break,
-                    event = acp.idle_event() => event?,
+                let event = match &mut connection {
+                    Connected::Claude(claude) => {
+                        let wake = tokio::select! {
+                            biased;
+                            _ = &mut requested => break,
+                            result = claude.wait_for_background_commands() => result?,
+                        };
+                        if !wake {
+                            retire = Some("background_finished");
+                            break;
+                        }
+                        None
+                    }
+                    Connected::Acp(acp) => tokio::select! {
+                        biased;
+                        _ = &mut requested => break,
+                        event = acp.idle_event() => event?,
+                    },
+                    _ => return Err(io::Error::other("Unexpected parked provider")),
                 };
                 let Some(service) = service.upgrade() else {
                     break;
                 };
                 if matches!(event, Some(ProviderEvent::Activity { .. })) {
-                    let running = acp.has_running_background_commands();
+                    let running = connection.provider().has_running_background_commands();
                     if running != has_daemons {
                         let mut store = service.lock()?;
                         service.update_acp_idle(&mut store, &thread, previous, running);
@@ -329,7 +360,7 @@ impl Orchestration {
                     }
                     continue;
                 }
-                if !allow_wake {
+                if !allow_wake && let Connected::Acp(acp) = &mut connection {
                     acp.dismiss_wake()?;
                     continue;
                 }
@@ -337,34 +368,54 @@ impl Orchestration {
                 while service.lock()?.active.contains_key(&previous) {
                     tokio::select! {
                         _ = &mut requested => {
-                            acp.dismiss_wake()?;
+                            if let Connected::Acp(acp) = &mut connection {
+                                acp.dismiss_wake()?;
+                            }
                             break 'listen;
                         }
                         result = changes.changed() => { result.map_err(io::Error::other)?; }
                     }
                 }
-                if service.start_antigravity_wake(&thread, previous)? {
+                if service.start_native_wake(&thread, previous)? {
                     break;
                 }
-                acp.dismiss_wake()?;
+                if let Connected::Acp(acp) = &mut connection {
+                    acp.dismiss_wake()?;
+                } else {
+                    retire = Some("wake_superseded");
+                    break;
+                }
             }
-            Ok(connection)
+            Ok((connection, retire))
         };
         let service = Arc::downgrade(self);
         let thread = job.thread_id.clone();
         let worker = self.runtime.spawn(async move {
-            let result = listen.await;
-            // A disconnected agent cannot report daemon completion.
-            if result.is_err()
+            let (result, reason) = match listen.await {
+                Ok((connection, reason)) => (Ok(connection), reason),
+                Err(error) => (Err(error), Some("disconnected")),
+            };
+            if let Some(reason) = reason
                 && let Some(service) = service.upgrade()
             {
                 let mut store = service.lock()?;
-                if store
-                    .idle_acp
-                    .get(&thread)
-                    .is_some_and(|live| live.run_id == previous)
+                // A concurrent user turn takes the connection and accepts the
+                // pending response before submitting the user's own prompt.
+                let user_taking_over = reason == "wake_superseded"
+                    && store
+                        .workspace
+                        .threads
+                        .get(&thread)
+                        .and_then(|t| t.runs.last())
+                        .is_some_and(|r| r.id != previous && r.status.is_active());
+                if !user_taking_over
+                    && store
+                        .idle_native
+                        .get(&thread)
+                        .is_some_and(|live| live.run_id == previous)
+                    && let Some(live) = store.idle_native.remove(&thread)
                 {
-                    store.idle_acp.remove(&thread);
+                    service.runtime.spawn(live.close(thread, reason));
                 }
             }
             result
@@ -384,7 +435,7 @@ impl Orchestration {
         let mut store = self.lock()?;
         // A new run can take the connection while its listener is waiting
         // for the store lock. Never assign that last frame to the new owner.
-        let Some(live) = store.idle_acp.get(thread_id) else {
+        let Some(live) = store.idle_native.get(thread_id) else {
             return Ok(());
         };
         if live.run_id != owner || live.instance != instance || live.native_id != native {
@@ -411,13 +462,13 @@ impl Orchestration {
         Ok(())
     }
 
-    fn start_antigravity_wake(
+    fn start_native_wake(
         self: &Arc<Self>,
         thread_id: &str,
         previous: uuid::Uuid,
     ) -> io::Result<bool> {
         let mut store = self.lock()?;
-        let Some(live) = store.idle_acp.get(thread_id) else {
+        let Some(live) = store.idle_native.get(thread_id) else {
             return Ok(false);
         };
         let mut draft = store.workspace.clone();
@@ -426,6 +477,7 @@ impl Orchestration {
             return Ok(false);
         };
         if store.shutting_down
+            || live.run_id != previous
             || last.id != previous
             || last.status != super::RunStatus::Completed
             || thread.side_chat.is_some()
@@ -451,6 +503,7 @@ impl Orchestration {
         job.continuation = true;
         draft.thread_mut(thread_id)?.runs.push(run);
         self.commit(&mut store, draft)?;
+        tracing::info!(thread_id, previous_run_id = %previous, run_id = %job.id, "continuing native background response");
         self.spawn_job(&mut store, job);
         Ok(true)
     }
@@ -500,7 +553,7 @@ impl Orchestration {
         &self,
         job: &Job,
         configuration: &ProviderInstanceConfig,
-        live: Option<LiveAcp>,
+        live: Option<LiveNative>,
         servers: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> io::Result<(Connected, String)> {
         if let Some(live) = live {
@@ -510,16 +563,23 @@ impl Orchestration {
                 && configuration.same_launch(&live.configuration)
                 && servers == &live.servers
             {
-                if let Ok(connection) = live.connection.take().await {
-                    return Ok((connection, live.native_id));
+                match live.connection.take().await {
+                    Ok(connection) => {
+                        tracing::info!(previous_run_id = %live.run_id, "reused parked provider session");
+                        return Ok((connection, live.native_id));
+                    }
+                    Err(error) => {
+                        tracing::warn!(previous_run_id = %live.run_id, kind = ?error.kind(), "could not resume parked provider session")
+                    }
                 }
             } else {
-                live.close().await;
+                live.close(job.thread_id.clone(), "session_or_configuration_changed")
+                    .await;
             }
         }
         if job.continuation {
             return Err(io::Error::other(
-                "The Antigravity process that requested this continuation is no longer available",
+                "The provider process that requested this continuation is no longer available",
             ));
         }
         let mut connection = self

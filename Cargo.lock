@@ -3704,6 +3704,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -3785,6 +3786,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tracing",
  "uuid",
  "windows-sys 0.61.2",
 ]

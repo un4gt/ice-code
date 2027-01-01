@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 
 let active;
 let hanging = false;
+let ownsServer = false;
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (type, fields = {}) => process.stdout.write(JSON.stringify({ v: 1, type, ...fields }) + "\n");
 
@@ -55,7 +56,15 @@ function start(turn) {
   }
   appendFileSync(transcript, turn.text + "\n");
   event(turn, "session", { session_id: turn.session_id });
-  if (turn.text === "crash") {
+  if (turn.text === "watch build") {
+    event(turn, "finished", { status: "completed", background_commands: true });
+    event(turn, "background_wake");
+  } else if (turn.text === "serve" || turn.text === "check server") {
+    ownsServer = true;
+    appendFileSync("server-owner", process.pid + "\n");
+    event(turn, "finished", { status: "completed", background_commands: true });
+    active = undefined;
+  } else if (turn.text === "crash") {
     process.stderr.write("x".repeat(96 * 1024) + "\nfixture died before result\n", () => process.exit(23));
   } else if (turn.text === "malformed") {
     process.stdout.write('{"v":1,"type":"nonsense"}\n');
@@ -104,9 +113,16 @@ for await (const line of lines) {
     responses.clear();
     active = frame;
     start(frame);
+  } else if (frame.type === "continue_wake" && frame.previous_turn_id === active?.turn_id) {
+    active = { ...active, turn_id: frame.turn_id };
+    event(active, "approval", { id: "deploy", tool: "Bash", detail: "check build" });
   } else if (frame.type === "interrupt" && frame.turn_id === active?.turn_id && !hanging) {
     finish(active, "interrupted");
   } else if (frame.type === "respond" && frame.turn_id === active?.turn_id) {
+    if (frame.id === "deploy" && frame.approved) {
+      answer(active, "build checked");
+      continue;
+    }
     if (responses.has(frame.id)) throw new Error("Duplicate response");
     responses.set(frame.id, frame);
     if (responses.size === 3) {
@@ -118,3 +134,4 @@ for await (const line of lines) {
   }
 }
 if (hanging) setInterval(() => {}, 1000);
+if (ownsServer) appendFileSync("server-closed", process.pid + "\n");

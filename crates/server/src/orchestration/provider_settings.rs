@@ -321,18 +321,21 @@ impl Orchestration {
         })
         .await
         .map_err(|_| io::Error::other("Antigravity sessions are still stopping"))?;
-        self.stop_idle_acp(id).await?;
+        self.stop_idle_native(id).await?;
         Ok(())
     }
 
-    async fn stop_idle_acp(&self, id: &str) -> io::Result<()> {
+    async fn stop_idle_native(&self, id: &str) -> io::Result<()> {
         let idle: Vec<_> = self
             .lock()?
-            .idle_acp
+            .idle_native
             .extract_if(|_, live| live.instance == id)
-            .map(|(_, live)| live)
             .collect();
-        futures_util::future::join_all(idle.into_iter().map(|v| v.close())).await;
+        futures_util::future::join_all(
+            idle.into_iter()
+                .map(|(thread, live)| live.close(thread, "provider_settings")),
+        )
+        .await;
         Ok(())
     }
 
@@ -348,7 +351,7 @@ impl Orchestration {
             match driver {
                 ProviderDriver::Antigravity => self.stop_antigravity(id).await?,
                 ProviderDriver::OpenCode => self.native_providers.stop_opencode(id).await,
-                ProviderDriver::Acp => self.stop_idle_acp(id).await?,
+                ProviderDriver::Acp | ProviderDriver::Claude => self.stop_idle_native(id).await?,
                 _ => {}
             }
         }
@@ -389,7 +392,7 @@ impl Orchestration {
         } else if disabling {
             match driver {
                 ProviderDriver::OpenCode => self.native_providers.stop_opencode(id).await,
-                ProviderDriver::Acp => self.stop_idle_acp(id).await?,
+                ProviderDriver::Acp | ProviderDriver::Claude => self.stop_idle_native(id).await?,
                 _ => {}
             }
         }
@@ -414,7 +417,7 @@ impl Orchestration {
         registry::remove_instance(&self.config, id)?;
         match driver {
             Some(ProviderDriver::OpenCode) => self.native_providers.stop_opencode(id).await,
-            Some(ProviderDriver::Acp) => self.stop_idle_acp(id).await?,
+            Some(ProviderDriver::Acp) => self.stop_idle_native(id).await?,
             _ => {}
         }
         self.update_environment(|_, environment| {

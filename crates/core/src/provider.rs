@@ -218,7 +218,7 @@ impl ProviderDriver {
     pub fn supports_steer(self) -> bool {
         matches!(
             self,
-            Self::Codex | Self::OpenCode | Self::Pi | Self::Antigravity
+            Self::Codex | Self::Claude | Self::OpenCode | Self::Pi | Self::Antigravity
         )
     }
 
@@ -227,14 +227,15 @@ impl ProviderDriver {
         active: &TurnOptions,
         next: &TurnOptions,
     ) -> bool {
-        // Pi's steer RPC carries only text and files. Its tool policy belongs to the running turn.
-        self == Self::Pi
-            && active
-                .permissions
-                .unwrap_or_else(|| self.default_permission())
-                != next
-                    .permissions
-                    .unwrap_or_else(|| self.default_permission())
+        // Claude and Pi cannot change tool policy through a steer. Both run
+        // supervised when the native turn request omits its permission mode.
+        let changed = active.permissions.unwrap_or(PermissionMode::Supervised)
+            != next.permissions.unwrap_or(PermissionMode::Supervised);
+        match self {
+            Self::Claude => changed || active.interaction_mode != next.interaction_mode,
+            Self::Pi => changed,
+            _ => false,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -793,6 +794,45 @@ pub enum AuthStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_queued_steer_requires_the_same_live_query_policy() {
+        use crate::orchestration::{InteractionMode, QueuedRun, Run, RunStatus};
+        let mut active = Run::new(
+            ModelSelection {
+                instance_id: "claude".into(),
+                model: "sonnet".into(),
+            },
+            TurnOptions::default(),
+            "first".into(),
+            "start".into(),
+            Vec::new(),
+        );
+        let mut queued = QueuedRun {
+            run: Run::new(
+                active.model.clone(),
+                TurnOptions::default(),
+                "second".into(),
+                "follow up".into(),
+                Vec::new(),
+            ),
+            fresh_context: false,
+        };
+        let driver = ProviderDriver::Claude;
+        active.status = RunStatus::Running;
+        active.provider_turn_id = Some("native-turn".into());
+        assert!(queued.can_steer(&active, driver));
+        queued.run.options.permissions = Some(PermissionMode::AutoAcceptEdits);
+        assert!(!queued.can_steer(&active, driver));
+        active.options.permissions = queued.run.options.permissions;
+        assert!(queued.can_steer(&active, driver));
+        queued.run.options.interaction_mode = InteractionMode::Plan;
+        assert!(!queued.can_steer(&active, driver));
+        active.options.interaction_mode = InteractionMode::Plan;
+        assert!(queued.can_steer(&active, driver));
+        active.stop_requested = true;
+        assert!(!queued.can_steer(&active, driver));
+    }
 
     #[test]
     fn custom_model_capabilities_populate_provider_model_options() {

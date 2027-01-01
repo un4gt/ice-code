@@ -1,14 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 
 import { promptContent, questionAnswers, questionsFor } from "./input.mjs";
-import { diagnostic, loadSdk, openQuery, probe, untilAbort } from "./sdk.mjs";
+import { diagnostic, loadSdk, openQuery, probe } from "./sdk.mjs";
 
 const VERSION = 1;
 const SKILL_MENTION = /(^|\s)\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))(?=[a-zA-Z0-9:_-]*[a-zA-Z])([a-zA-Z0-9][a-zA-Z0-9:_-]*)(?=\s|$)/gu;
 const FRAME_BYTES = 4 * 1024 * 1024;
+const BACKGROUND_SHELL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const WAKE_START_TIMEOUT_MS = 30_000;
+// Leave room for the reply before the host's 25 second submission deadline.
+const STEER_PREPARE_TIMEOUT_MS = 20_000;
 const MODES = {
   supervised: "default",
   accept_edits: "acceptEdits",
@@ -24,6 +29,7 @@ lines.once("close", () => {
   host.abort();
   if (active) {
     active.stopping = true;
+    active.wake?.resolve(false);
     active.controller.abort();
     cancelInteractions(active);
   }
@@ -52,7 +58,8 @@ function cancelInteractions(run) {
   for (const settle of run.pending.values()) settle(null);
 }
 
-function ask(run, signal, kind, fields) {
+async function ask(run, signal, kind, fields) {
+  if (run.parked && !await offerWake(run)) return null;
   if (signal.aborted || run.controller.signal.aborted || run.stopping) return null;
   const id = randomUUID();
   return new Promise((resolve, reject) => {
@@ -123,6 +130,21 @@ async function resumeDialog(mode, run, request, { signal }) {
   return { behavior: "completed", result };
 }
 
+// BASH_DEFAULT_TIMEOUT_MS would also change when a foreground command times out.
+// Only supply the missing tool input. Claude still makes the permission decision.
+async function backgroundShellTimeout({ tool_name, tool_input }) {
+  if ((tool_name !== "Bash" && tool_name !== "PowerShell")
+      || tool_input?.run_in_background !== true || tool_input.timeout !== undefined) {
+    return {};
+  }
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      updatedInput: { ...tool_input, timeout: BACKGROUND_SHELL_TIMEOUT_MS },
+    },
+  };
+}
+
 function optionsFor(run, start, sdk) {
   const mode = MODES[start.permissions];
   if (!mode) throw new Error("Invalid Claude permission mode");
@@ -136,6 +158,9 @@ function optionsFor(run, start, sdk) {
     ...(start.model ? { model: start.model } : {}),
     ...(start.effort ? { effort: start.effort } : {}),
     tools: { type: "preset", preset: "claude_code" },
+    hooks: {
+      PreToolUse: [{ matcher: "^(Bash|PowerShell)$", hooks: [backgroundShellTimeout] }],
+    },
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
@@ -154,16 +179,13 @@ function optionsFor(run, start, sdk) {
   };
 }
 
-async function* prompt(run, start, content) {
-  if (run.stopping || run.controller.signal.aborted) return;
-  yield {
-    type: "user",
-    uuid: run.id,
-    session_id: start.session_id,
-    parent_tool_use_id: null,
-    message: { role: "user", content },
-  };
-  await untilAbort(run.controller.signal);
+function hasBackgroundShell(run) {
+  for (const task of run.tasks.values()) {
+    if (task.task_type === "local_bash" && task.confirmedBackground && task.background && !task.ended) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isAgent(task) {
@@ -185,9 +207,13 @@ function hasWaitingTask(run) {
 }
 
 function leaveBackground(run, task) {
+  if (task.task_type === "local_bash" && task.background && task.confirmedBackground) {
+    // The last shell can leave the roster just before the root result.
+    run.shellReport = true;
+  }
   // Older CLIs omit is_backgrounded. A task that both started and ended
   // before the result, without ever appearing in the roster, may be foreground.
-  if (waitingFor(task) && isAgent(task) && (task.confirmedBackground || run.betweenResults)) {
+  if (!run.parked && waitingFor(task) && isAgent(task) && (task.confirmedBackground || run.betweenResults)) {
     // A report delivered during a response may already be part of it. One
     // delivered after its result still needs a new response from the parent.
     run.pendingReport = run.betweenResults ? "after-result" : "during-response";
@@ -203,7 +229,8 @@ function observeTask(run, message, roster = false) {
   if (task?.runId && runId && runId < task.runId) return;
   if (roster || message.subtype === "task_started") {
     if (task?.ended && ((roster && !runId) || (runId && task.runId === runId))) return;
-    if (!isAgent(message) && message.is_backgrounded === false) return;
+    // A foreground Bash command can be moved to the background at its timeout.
+    if (!isAgent(message) && message.task_type !== "local_bash" && message.is_backgrounded === false) return;
     if (!task || task.ended || (runId && task.runId && runId !== task.runId)) {
       task = {};
       run.tasks.set(id, task);
@@ -214,7 +241,8 @@ function observeTask(run, message, roster = false) {
     task.confirmedBackground ||= roster || message.is_backgrounded === true;
     task.nested ||= Boolean(message.parent_task_id || message.parent_tool_use_id || message.spawn_depth > 1);
     task.ambient = Boolean(message.ambient || message.skip_transcript);
-    if (isAgent(task) && (!task.reported || task.parent !== message.parent_task_id || task.title !== message.description)) {
+    if (!run.parked && isAgent(task)
+        && (!task.reported || task.parent !== message.parent_task_id || task.title !== message.description)) {
       task.reported = true;
       task.parent = message.parent_task_id;
       task.title = message.description;
@@ -235,7 +263,7 @@ function observeTask(run, message, roster = false) {
     } else if (message.subtype === "task_notification") {
       leaveBackground(run, task);
       task.ended = true;
-      if (isAgent(task)) {
+      if (!run.parked && isAgent(task)) {
         event(run, "message", { message: {
           type: "system", subtype: "task_notification", task_id: id, status: message.status,
         } });
@@ -257,14 +285,14 @@ function sdkMessage(run, start, message) {
     } else if (["task_started", "task_updated", "task_notification"].includes(message.subtype)) {
       observeTask(run, message);
     }
-    if (
+    if (!run.parked && (
       message.subtype === "compact_boundary"
       || (message.subtype === "status" && (message.status === "compacting" || message.status == null))
-    ) {
+    )) {
       event(run, "message", { message });
     }
   }
-  if (message.parent_tool_use_id != null) return;
+  if (run.parked || message.parent_tool_use_id != null) return;
   if (!run.confirmed && message.session_id && (
     message.type === "result" || message.type === "system" && message.subtype === "init"
   )) {
@@ -331,7 +359,7 @@ function resultStatus(result) {
 // Neither running agents nor an active model response have this deadline.
 async function nextAfterResult(run) {
   const waiting = hasWaitingTask(run);
-  if (run.stopping || (!waiting && !run.pendingReport)) return;
+  if (run.stopping || (!waiting && !run.pendingReport && !run.steers.size)) return;
   if (waiting) run.wakeDeadline = undefined;
   let timer;
   try {
@@ -340,56 +368,201 @@ async function nextAfterResult(run) {
       if (!waiting) {
         run.wakeDeadline ??= Date.now() + WAKE_START_TIMEOUT_MS;
         timer = setTimeout(() => {
-          if (run.pendingReport === "during-response") resolve();
+          if (run.steers.size) reject(new Error(
+            "Claude did not confirm the follow-up. Check the conversation before sending it again.",
+          ));
+          else if (run.pendingReport === "during-response") resolve();
           else reject(new Error(
             "Claude did not resume after its background tasks ended. Ask Claude to continue in this session.",
           ));
         }, run.wakeDeadline - Date.now());
       }
     });
-    return await Promise.race([run.query.runtime.next(), released]);
+    // A released wait may leave a read in flight. Keep it for the idle listener.
+    run.read ??= run.query.runtime.next();
+    return await Promise.race([run.read, released]);
   } finally {
     clearTimeout(timer);
     run.release = undefined;
   }
 }
 
+async function preparePrompt(sdk, run, start) {
+  const mentions = [...start.text.matchAll(SKILL_MENTION)];
+  let leading = start.text;
+  let skillCommand;
+  if (mentions.length) {
+    const inventory = await probe(sdk, run.controller.signal);
+    const skills = new Map(inventory.skills.map(skill => [skill.name, skill]));
+    const matches = mentions.filter(match => skills.has(match[2]));
+    const last = matches.at(-1);
+    if (last) {
+      const position = last.index + last[1].length;
+      skillCommand = "/" + last[2] + start.text.slice(last.index + last[0].length);
+      leading = start.text.slice(0, position).trim() ? start.text.replace(
+        SKILL_MENTION,
+        (token, space, name) => {
+          const skill = skills.get(name);
+          if (!skill) return token;
+          const hint = skill.userInvocationOnly && skill.path && name !== last[2]
+            ? " [The user invoked this skill. Follow the instructions at: " + skill.path + "]"
+            : "";
+          return space + "/" + name + hint;
+        },
+      ).trimEnd() : "";
+    }
+  }
+  const content = leading.trim() || start.files.length || !skillCommand
+    ? await promptContent(leading, start.files, run.controller.signal)
+    : [];
+  if (skillCommand) content.push({ type: "text", text: skillCommand });
+  return {
+    type: "user",
+    uuid: start.turn_id,
+    session_id: start.session_id,
+    parent_tool_use_id: null,
+    message: { role: "user", content },
+  };
+}
+
+async function steer(sdk, run, frame) {
+  const reply = (error) => send({
+    type: "event", turn_id: frame.turn_id, event: "steer_reply", message_id: frame.message_id, error,
+  });
+  const available = () => run && run.id === frame.turn_id && !run.stopping && !run.finished && !run.parked;
+  const closed = "Claude is no longer accepting follow-ups for this turn.";
+  if (!available()) return reply(closed);
+  const uuid = randomUUID();
+  let timer;
+  try {
+    // Wait for the first prompt too. If preparation times out, no late write
+    // may reach Claude after the host has retained the message for retry.
+    const [, prompt] = await Promise.race([
+      Promise.all([run.starting, preparePrompt(sdk, run, {
+        ...frame, turn_id: uuid, session_id: run.config.session_id,
+      })]),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out preparing the Claude follow-up.")),
+          STEER_PREPARE_TIMEOUT_MS);
+      }),
+    ]);
+    if (!available() || !run.query || !run.input.writable) return reply(closed);
+    run.input.write({ ...prompt, priority: "now" });
+    run.steers.set(uuid, { messageId: frame.message_id });
+    run.awaitingPrompt = true;
+    reply();
+  } catch (error) {
+    reply(diagnostic(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function observeSteers(run, message) {
+  if (!run.steers.size || run.stopping || message.parent_tool_use_id != null) return;
+  if (message.origin?.kind === "task-notification") return;
+  const lifecycle = message.type === "command_lifecycle";
+  if (lifecycle && message.state !== "started") {
+    if (["discarded", "cancelled", "refused"].includes(message.state)) {
+      run.steers.delete(message.command_uuid);
+    }
+    return;
+  }
+  // Queued and completed lifecycle events alone do not establish consumption.
+  // Claude can fold several prompts into a single response.
+  const ids = Array.isArray(message.user_message_uuids) ? message.user_message_uuids
+    : [lifecycle ? message.command_uuid : message.user_message_uuid];
+  for (const id of ids) {
+    const steer = run.steers.get(id);
+    if (!steer) continue;
+    run.steers.delete(id);
+    event(run, "input_included", { message_id: steer.messageId });
+    run.betweenResults = false;
+    run.wakeDeadline = undefined;
+  }
+}
+
+// Only the prompt may change on an existing SDK query. In particular, a new
+// permission mode or MCP configuration must not inherit the previous policy.
+function queryConfig({ turn_id, text, files, resume, ...config }) {
+  return config;
+}
+
+// A task notification is input to the existing CLI, not a new user prompt.
+// Hold its first root frame until ICE gives it an owner, including approvals.
+function offerWake(run) {
+  if (run.finished || run.stopping || run.controller.signal.aborted) return false;
+  if (!run.wake) {
+    let resolve;
+    const accepted = new Promise(settle => { resolve = settle; });
+    run.wake = { accepted, resolve };
+    event(run, "background_wake", {});
+  }
+  return run.wake.accepted;
+}
+
+function resumeQuery(run, turnId, prompt) {
+  run.id = turnId;
+  run.parked = false;
+  run.confirmed = false;
+  run.shellReport = false;
+  run.wakeDeadline = undefined;
+  run.awaitingPrompt = Boolean(prompt);
+  run.wake?.resolve(true);
+  run.wake = undefined;
+  if (prompt) run.input.write(prompt);
+}
+
+function nextMessage(run) {
+  if (run.betweenResults) return nextAfterResult(run);
+  run.read ??= run.query.runtime.next();
+  if (!run.parked || hasBackgroundShell(run)) {
+    run.wakeDeadline = undefined;
+    return run.read;
+  }
+  // An empty roster often arrives before task_notification, init and the
+  // response. Bound only this gap, never the running command or response.
+  run.wakeDeadline ??= Date.now() + WAKE_START_TIMEOUT_MS;
+  let timer;
+  return Promise.race([
+    run.read,
+    new Promise(resolve => {
+      timer = setTimeout(() => {
+        if (run.parked && !run.wake) resolve();
+      }, run.wakeDeadline - Date.now());
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function turn(sdk, run, start) {
   let result;
   try {
-    const mentions = [...start.text.matchAll(SKILL_MENTION)];
-    let leading = start.text;
-    let skillCommand;
-    if (mentions.length) {
-      const inventory = await probe(sdk, run.controller.signal);
-      const skills = new Map(inventory.skills.map(skill => [skill.name, skill]));
-      const matches = mentions.filter(match => skills.has(match[2]));
-      const last = matches.at(-1);
-      if (last) {
-        const position = last.index + last[1].length;
-        skillCommand = "/" + last[2] + start.text.slice(last.index + last[0].length);
-        leading = start.text.slice(0, position).trim() ? start.text.replace(
-          SKILL_MENTION,
-          (token, space, name) => {
-            const skill = skills.get(name);
-            if (!skill) return token;
-            const hint = skill.userInvocationOnly && skill.path && name !== last[2]
-              ? " [The user invoked this skill. Follow the instructions at: " + skill.path + "]"
-              : "";
-            return space + "/" + name + hint;
-          },
-        ).trimEnd() : "";
-      }
-    }
-    const content = leading.trim() || start.files.length || !skillCommand
-      ? await promptContent(leading, start.files, run.controller.signal)
-      : [];
-    if (skillCommand) content.push({ type: "text", text: skillCommand });
+    run.starting = preparePrompt(sdk, run, start);
+    const prompt = await run.starting;
+    run.starting = undefined;
     if (run.stopping) return;
-    run.query = openQuery(sdk, prompt(run, start, content), run.controller, optionsFor(run, start, sdk));
+    run.input = new PassThrough({ objectMode: true });
+    run.input.write(prompt);
+    run.query = openQuery(sdk, run.input, run.controller, optionsFor(run, start, sdk));
     while (true) {
-      const next = run.betweenResults ? await nextAfterResult(run) : await run.query.runtime.next();
-      if (!next) break;
+      const next = await nextMessage(run);
+      if (!next) {
+        if (run.parked || run.stopping || (!hasBackgroundShell(run) && !run.shellReport)) break;
+        // Finish the ICE turn without ending the SDK input stream. The same
+        // reader continues to observe task exits until the next user message.
+        run.parked = true;
+        run.shellReport = false;
+        run.betweenResults = false;
+        run.pendingReport = undefined;
+        run.wakeDeadline = undefined;
+        for (const [id, task] of run.tasks) {
+          if (!task.background || task.ended) run.tasks.delete(id);
+        }
+        cancelInteractions(run);
+        event(run, "finished", { ...result, background_commands: true });
+        continue;
+      }
+      run.read = undefined;
       if (next.done) throw new Error("Claude CLI closed the stream before sending a result");
       const message = next.value;
       if (message.isReplay === true || (message.type === "result" && message.parent_tool_use_id != null)) continue;
@@ -399,11 +572,28 @@ async function turn(sdk, run, start) {
         }
         continue;
       }
+      const notification = message.type === "result" && message.origin?.kind === "task-notification";
+      // A zero-turn acknowledgement can arrive before the actual wake.
+      if (notification && message.subtype === "success" && !message.is_error
+          && message.num_turns === 0 && message.result === "") continue;
+      if (run.parked) {
+        const rootResponse = message.parent_tool_use_id == null && (
+          message.type === "assistant" || message.type === "stream_event" || notification
+          || message.type === "system" && message.status === "requesting"
+        );
+        if (!rootResponse) {
+          sdkMessage(run, start, message);
+          continue;
+        }
+        if (!await offerWake(run)) break;
+      }
+      observeSteers(run, message);
       if (message.type === "result") {
-        const notification = message.origin?.kind === "task-notification";
-        // A zero-turn acknowledgement can arrive before the actual wake.
-        if (notification && message.subtype === "success" && !message.is_error
-            && message.num_turns === 0 && message.result === "") continue;
+        // If a user message won the race, the preceding wake cannot finish it.
+        if (notification && run.awaitingPrompt && !run.stopping) {
+          sdkMessage(run, start, message);
+          continue;
+        }
         // Some CLIs send only a result, without init or a streamed response.
         // Do not consume notifications that arrived during an earlier response.
         if (run.betweenResults) {
@@ -411,8 +601,23 @@ async function turn(sdk, run, start) {
           run.wakeDeadline = undefined;
         }
         run.betweenResults = true;
-        result = run.stopping ? { status: "interrupted" } : resultStatus(message);
-        const context = result.status === "completed" && !hasWaitingTask(run) && !run.pendingReport
+        // Priority "now" can abort the previous segment before Claude starts
+        // the next prompt. This result still contributes usage to the same ICE turn.
+        const replaced = run.steers.size > 0 && !notification
+          && ["aborted_streaming", "aborted_tools"].includes(message.terminal_reason);
+        if (replaced || message.queued_turn_count > 0) {
+          for (const steer of run.steers.values()) steer.awaitingNextResult = true;
+        } else if (!notification && !message.user_message_uuid && !message.user_message_uuids?.length) {
+          // Older CLIs can finish the replacement response without echoing
+          // any UUID. End the wait, but leave these inputs unconfirmed in ICE.
+          for (const [id, steer] of run.steers) {
+            if (steer.awaitingNextResult) run.steers.delete(id);
+          }
+        }
+        run.awaitingPrompt = run.steers.size > 0;
+        result = replaced ? { status: "completed" } : resultStatus(message);
+        if (run.stopping) result = { status: "interrupted" };
+        const context = result.status === "completed" && !run.steers.size && !hasWaitingTask(run) && !run.pendingReport
           ? await contextSummary(run.query.runtime) : undefined;
         sdkMessage(run, start, { ...message, iceContextUsage: context });
         if (result.status !== "completed") break;
@@ -435,7 +640,9 @@ async function turn(sdk, run, start) {
       : { status: "failed", message: run.query?.detail(error) ?? diagnostic(error) };
   } finally {
     run.finished = true;
+    run.wake?.resolve(false);
     cancelInteractions(run);
+    run.input?.end();
     try {
       if (run.query) await run.query.close();
     } catch (error) {
@@ -443,7 +650,8 @@ async function turn(sdk, run, start) {
       lines.close();
     }
     if (active === run) active = undefined;
-    event(run, "finished", run.stopping ? { status: "interrupted" } : result);
+    if (run.parked) event(run, "background_finished", result?.status === "failed" ? { failed: true } : {});
+    else event(run, "finished", run.stopping ? { status: "interrupted" } : result);
   }
 }
 
@@ -476,12 +684,42 @@ async function main() {
     const frame = read(line);
     switch (frame.type) {
       case "start": {
+        const previous = active;
+        if (previous?.parked && !previous.finished && frame.resume
+            && isDeepStrictEqual(previous.config, queryConfig(frame))) {
+          const prompt = await preparePrompt(sdk, previous, frame);
+          if (previous.parked && !previous.finished && !previous.stopping) {
+            resumeQuery(previous, frame.turn_id, prompt);
+            break;
+          }
+        }
+        if (previous?.parked) {
+          previous.wake?.resolve(false);
+          if (!previous.finished) previous.controller.abort();
+          await previous.done;
+        }
         if (active) throw new Error("Claude already has an active turn");
-        const run = { id: frame.turn_id, controller: new AbortController(), pending: new Map(), tasks: new Map() };
+        const run = {
+          id: frame.turn_id,
+          config: queryConfig(frame),
+          controller: new AbortController(),
+          pending: new Map(),
+          steers: new Map(),
+          tasks: new Map(),
+        };
         active = run;
         run.done = turn(sdk, run, frame);
         break;
       }
+      case "steer":
+        await steer(sdk, active, frame);
+        break;
+      case "continue_wake":
+        if (!active?.parked || !active.wake || active.id !== frame.previous_turn_id) {
+          throw new Error("Claude background response is no longer available");
+        }
+        resumeQuery(active, frame.turn_id);
+        break;
       case "respond":
         if (active?.id === frame.turn_id) active.pending.get(frame.id)?.(frame);
         break;
@@ -513,7 +751,9 @@ async function main() {
               }
             }
             result = { matched, unmatched };
-            if (matched.length && !cmd.waiting && !hasWaitingTask(run) && !run.pendingReport) run.release?.();
+            if (matched.length && !cmd.waiting && !hasWaitingTask(run) && !run.pendingReport && !run.steers.size) {
+              run.release?.();
+            }
           }
           event(run, "background_reply", {request_id: frame.request_id, result});
         } catch (error) {

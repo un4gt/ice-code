@@ -59,12 +59,12 @@ function client(cwd, override) {
     send(type, fields = {}) {
       child.stdin.write(JSON.stringify({ v: 1, type, ...fields }) + "\n");
     },
-    async next() {
+    async next(timeout = 5_000) {
       let timer;
       try {
         const { done, value } = await Promise.race([
           frames.next(),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`No frame: ${stderr}`)), 5_000); }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`No frame: ${stderr}`)), timeout); }),
         ]);
         assert.equal(done, false, stderr);
         return JSON.parse(value);
@@ -106,6 +106,81 @@ async function finish(host, turn, status) {
 }
 
 const jsonFile = async (cwd, name) => JSON.parse(await readFile(join(cwd, name), "utf8"));
+
+test("only explicit background shells without a timeout get two hours and no permission override", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, randomUUID(), "shell timeouts");
+  await finish(host, turn, "completed");
+  const updated = (input) => ({
+    hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { ...input, timeout: 7200000 } },
+  });
+  assert.deepEqual(await jsonFile(cwd, "fixture-decisions.json"), {
+    serve: updated({ command: "serve", run_in_background: true, description: "Preview" }),
+    watch: updated({ command: "watch", run_in_background: true }),
+    build: {},
+    test: {},
+  });
+});
+
+test("steers the current Claude query with attachments and waits through a replaced result", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const turn = start(host, session, "await steer");
+  const file = join(cwd, "steer.png");
+  host.send("steer", { turn_id: turn, message_id: "bad", text: "missing", files: [{ path: file, image: true }] });
+  let rejected = await host.next();
+  if (rejected.event === "session") rejected = await host.next();
+  assert.equal(rejected.event, "steer_reply");
+  assert.equal(rejected.message_id, "bad");
+  assert.ok(rejected.error);
+  await writeFile(file, Buffer.from(png, "base64"));
+  host.send("steer", { turn_id: turn, message_id: "ice-id", text: "new focus", files: [{ path: file, image: true }] });
+  const events = await finish(host, turn, "completed");
+  const input = await jsonFile(cwd, "fixture-prompt.json");
+  assert.equal(input.session_id, session);
+  assert.notEqual(input.uuid, turn);
+  assert.equal(input.priority, "now");
+  assert.equal(input.message.content[0].source.data, png);
+  assert.equal(events.find(e => e.event === "steer_reply").error, undefined);
+  assert.deepEqual(events.filter(e => e.event === "input_included").map(e => e.message_id), ["ice-id"]);
+  assert.equal(events.at(-1).message.result, "received new focus");
+  assert.equal(await readFile(join(cwd, "session-" + session), "utf8"), "await steer\nnew focus\n");
+});
+
+test("an older CLI can finish the replacement response without a UUID receipt", async (t) => {
+  const { connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, randomUUID(), "await steer");
+  host.send("steer", { turn_id: turn, message_id: "legacy", text: "legacy steer", files: [] });
+  const events = await finish(host, turn, "completed");
+  assert.ok(!events.some(e => e.event === "input_included"));
+  assert.equal(events.at(-1).message.result, "unattributed reply");
+});
+
+test("a queued or refused Claude prompt is not a receipt and Stop releases a pending steer", async (t) => {
+  const { connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const turn = start(host, randomUUID(), "await steer");
+  host.send("steer", { turn_id: turn, message_id: "refused", text: "refuse steer", files: [] });
+  const events = await finish(host, turn, "completed");
+  assert.ok(!events.some(e => e.event === "input_included"));
+  const next = start(host, randomUUID(), "await steer");
+  host.send("steer", { turn_id: next, message_id: "pending", text: "hold steer", files: [] });
+  let event;
+  do {
+    event = await host.next();
+    assert.notEqual(event.event, "input_included");
+    assert.notEqual(event.event, "finished");
+  } while (event.message?.terminal_reason !== "aborted_tools");
+  host.send("interrupt", { turn_id: next });
+  await finish(host, next, "interrupted");
+});
 
 test("returns the chosen resume action to the SDK and skips the question when disabled", async (t) => {
   const { cwd, connect } = await workspace(t);
@@ -321,6 +396,51 @@ test("an agent wait can be interrupted or explicitly released, without affecting
   const events = await finish(host, next, "completed");
   assert.ok(events.some(event => event.message?.result === "done"));
   assert.ok(!events.some(event => event.message?.task_id === "old"));
+});
+
+test("a shell notification after an empty roster continues without a second prompt", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const first = start(host, session, "watch build");
+  await finish(host, first, "completed");
+  assert.deepEqual(await host.next(), { v: 1, type: "event", turn_id: first, event: "background_wake" });
+  const second = randomUUID();
+  host.send("continue_wake", { previous_turn_id: first, turn_id: second });
+  const events = await finish(host, second, "completed");
+  assert.deepEqual(events.filter(e => e.message).map(e => e.message.result), ["build done"]);
+  assert.equal(await readFile(join(cwd, "session-" + session), "utf8"), "watch build\n");
+});
+
+test("a pending notification cannot complete a concurrently submitted user prompt", async (t) => {
+  const { connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const first = start(host, session, "watch build");
+  await finish(host, first, "completed");
+  assert.equal((await host.next()).event, "background_wake");
+  const second = start(host, session, "next prompt", { resume: true });
+  const events = await finish(host, second, "completed");
+  assert.deepEqual(events.filter(e => e.message).map(e => e.message.result), ["build done", "watch build / next prompt"]);
+});
+
+test("background shells retain one CLI across completed turns until the live roster empties", async (t) => {
+  const { connect } = await workspace(t);
+  const host = connect();
+  await boot(host, false);
+  const session = randomUUID();
+  const first = start(host, session, "start shells");
+  const initial = await finish(host, first, "completed");
+  const second = start(host, session, "stop watcher", { resume: true });
+  const followUp = await finish(host, second, "completed");
+  const pid = initial.find(e => e.message?.type === "result")?.message.result;
+  assert.ok(pid);
+  assert.equal(followUp.find(e => e.message?.type === "result")?.message.result, pid);
+  assert.deepEqual(await host.next(35_000), { v: 1, type: "event", turn_id: second, event: "background_finished" });
+  const third = start(host, session, "ordinary", { resume: true });
+  await finish(host, third, "completed");
 });
 
 test("waits for named background tasks and stops only the named workflow", async (t) => {

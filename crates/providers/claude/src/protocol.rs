@@ -44,6 +44,16 @@ pub(super) enum Command<'a> {
         system_instructions: Option<&'a str>,
         output_instructions: Option<&'a str>,
     },
+    ContinueWake {
+        previous_turn_id: &'a str,
+        turn_id: &'a str,
+    },
+    Steer {
+        turn_id: &'a str,
+        message_id: &'a str,
+        text: &'a str,
+        files: Vec<File<'a>>,
+    },
     Interrupt {
         turn_id: &'a str,
     },
@@ -103,6 +113,13 @@ pub(super) enum Frame {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Event {
+    SteerReply {
+        message_id: String,
+        error: Option<String>,
+    },
+    InputIncluded {
+        message_id: String,
+    },
     BackgroundReply {
         request_id: uuid::Uuid,
         result: Option<Value>,
@@ -130,6 +147,13 @@ pub(super) enum Event {
     Finished {
         status: Outcome,
         message: Option<String>,
+        #[serde(default)]
+        background_commands: bool,
+    },
+    BackgroundWake,
+    BackgroundFinished {
+        #[serde(default)]
+        failed: bool,
     },
 }
 

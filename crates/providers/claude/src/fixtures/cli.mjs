@@ -34,12 +34,16 @@ if (args[0] === "--version") {
     modelUsage: {}, permission_denials: [], ...fields,
   });
   const decisions = {};
+  let preToolHooks;
   let interrupted = false;
+  let initialPrompt;
+  let waitingSteer;
 
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     const frame = JSON.parse(line);
     if (frame.type === "control_request") {
       if (frame.request.subtype === "initialize") {
+        preToolHooks = frame.request.hooks?.PreToolUse;
         writeFileSync("fixture-initialize.json", JSON.stringify(args));
         answer(frame.request_id, {
           commands: [{ name: "review", description: "Review changes", argumentHint: "" }], output_style: "default", available_output_styles: ["default"],
@@ -66,9 +70,42 @@ if (args[0] === "--version") {
         result("No conversation found", true);
         continue;
       }
-      message({ type: "system", subtype: "init" });
       const text = frame.message.content.find((block) => block.type === "text")?.text ?? "";
       appendFileSync(transcript, text + "\n");
+      if (frame.priority === "now") {
+        if (text === "legacy steer") {
+          result("", true, { subtype: "error_during_execution", errors: [], terminal_reason: "aborted_streaming" });
+          message({ type: "system", subtype: "init" });
+          result("unattributed reply");
+          continue;
+        }
+        message({ type: "command_lifecycle", state: "queued", command_uuid: frame.uuid });
+        if (text === "hold steer") {
+          waitingSteer = frame.uuid;
+          result("", true, { subtype: "error_during_execution", errors: [], terminal_reason: "aborted_tools",
+            user_message_uuid: initialPrompt });
+          continue;
+        }
+        if (text === "refuse steer") {
+          message({ type: "command_lifecycle", state: "started", command_uuid: frame.uuid, parent_tool_use_id: "child" });
+          message({ type: "command_lifecycle", state: "started", command_uuid: frame.uuid, isReplay: true });
+          message({ type: "command_lifecycle", state: "refused", command_uuid: frame.uuid });
+          result("original answer", false, { user_message_uuid: initialPrompt });
+          continue;
+        }
+        if (!waitingSteer) {
+          result("", false, { terminal_reason: "aborted_streaming", user_message_uuid: initialPrompt });
+          message({ type: "command_lifecycle", state: "started", command_uuid: frame.uuid });
+          result("background report", false, { origin: { kind: "task-notification" } });
+        }
+        const consumed = waitingSteer ? [waitingSteer, frame.uuid] : [frame.uuid];
+        waitingSteer = undefined;
+        result("received " + text, false, { user_message_uuids: consumed, user_message_uuid: frame.uuid });
+        continue;
+      }
+      message({ type: "system", subtype: "init" });
+      initialPrompt = frame.uuid;
+      if (text === "await steer") continue;
       if (text === "parallel review") {
         const tasks = ["altitude", "efficiency", "simplification", "reuse"].map(task_id => ({
           task_id, task_type: "local_agent", description: task_id, run_id: "02",
@@ -109,6 +146,45 @@ if (args[0] === "--version") {
         message({ type: "system", subtype: "task_started", task_type: "local_bash",
           task_id: "dev-server", is_backgrounded: true });
         result("done");
+      } else if (text === "watch build") {
+        const task = { task_type: "local_bash", task_id: "build" };
+        const origin = { kind: "task-notification" };
+        message({ type: "system", subtype: "background_tasks_changed", tasks: [task] });
+        result("build started");
+        message({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+        message({ type: "system", subtype: "task_notification", task_id: task.task_id, status: "completed" });
+        result("", false, { origin, num_turns: 0 });
+        message({ type: "assistant", parent_tool_use_id: "child", message: { content: [{ type: "text", text: "private" }] } });
+        message({ type: "system", subtype: "init" });
+        message({ type: "system", subtype: "status", status: "requesting" });
+        result("build done", false, { origin });
+      } else if (text === "shell timeouts") {
+        const cases = [
+          ["Bash", { command: "serve", run_in_background: true, description: "Preview" }],
+          ["PowerShell", { command: "watch", run_in_background: true }],
+          ["Bash", { command: "build", run_in_background: true, timeout: 45000 }],
+          ["PowerShell", { command: "test" }],
+        ];
+        for (const [tool_name, tool_input] of cases) {
+          const hook = preToolHooks.find((entry) => new RegExp(entry.matcher).test(tool_name));
+          send({ type: "control_request", request_id: tool_input.command, request: {
+            subtype: "hook_callback", callback_id: hook.hookCallbackIds[0],
+            input: { hook_event_name: "PreToolUse", tool_name, tool_input },
+          } });
+        }
+      } else if (text === "start shells") {
+        const shell = { task_type: "local_bash", task_id: "http" };
+        message({ type: "system", subtype: "task_started", ...shell, is_backgrounded: false });
+        message({ type: "system", subtype: "task_updated", task_id: shell.task_id, patch: { is_backgrounded: true } });
+        message({ type: "system", subtype: "task_started", task_type: "local_bash",
+          task_id: "watch", is_backgrounded: true });
+        result(String(process.pid));
+      } else if (text === "stop watcher") {
+        message({ type: "system", subtype: "task_notification", task_id: "watch", status: "completed" });
+        result(String(process.pid));
+        // The last command leaves after Claude's response. A roster alone
+        // must be sufficient even if the individual notification is lost.
+        message({ type: "system", subtype: "background_tasks_changed", tasks: [] });
       } else if (text === "workflow controls") {
         message({ type: "system", subtype: "background_tasks_changed", tasks: [{task_id:"release",task_type:"local_workflow",description:"Release"}] });
         request("approve","Bash",{command:"echo fixture"});
@@ -129,7 +205,10 @@ if (args[0] === "--version") {
       }
     } else if (frame.type === "control_response" && !interrupted) {
       decisions[frame.response.request_id] = frame.response.response;
-      if (decisions.approve && decisions.question) {
+      if (decisions.serve && decisions.watch && decisions.build && decisions.test) {
+        writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
+        result("shell inputs received");
+      } else if (decisions.approve && decisions.question) {
         writeFileSync("fixture-decisions.json", JSON.stringify(decisions));
         result("decisions received");
       } else if (decisions.dialog) {

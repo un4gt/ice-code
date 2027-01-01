@@ -165,6 +165,41 @@ async fn collect(
 
 #[tokio::test]
 #[ignore = "requires Node and the locked SDK installed in src/sidecar"]
+async fn steers_preserve_the_active_turn_and_confirm_only_consumed_inputs() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let cwd = directory.path();
+    let config = Config {
+        claude_path: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/cli.mjs")),
+        ..Config::default()
+    };
+    let mut claude = Claude::connect(&config, cwd, cwd, "claude-fixture").await?;
+    let thread = new_thread(&mut claude, cwd).await?;
+    let turn = start(&mut claude, &thread, "await steer").await?;
+    claude.steer_turn(&turn, "one", "hold steer", &[]).await?;
+    claude.steer_turn(&turn, "two", "follow up", &[]).await?;
+    let (events, status) = collect(&mut claude, &turn).await?;
+    assert_eq!(status, TurnStatus::Completed);
+    let mut receipts = Vec::new();
+    for event in &events {
+        if let ProviderEvent::InputIncluded {
+            turn: owner,
+            message_id,
+        } = event
+        {
+            assert_eq!(owner, &turn);
+            receipts.push(message_id.as_str());
+        }
+    }
+    assert_eq!(receipts, ["one", "two"]);
+    assert!(events.iter().any(|event| matches!(event,
+        ProviderEvent::TextCompleted { text, .. } if text == "received follow up"
+    )));
+    assert!(claude.steer_turn(&turn, "late", "late", &[]).await.is_err());
+    claude.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires Node and the locked SDK installed in src/sidecar"]
 async fn background_reviews_reach_the_parent_in_one_ice_turn() -> io::Result<()> {
     use ice::orchestration::SubagentStatus;
 

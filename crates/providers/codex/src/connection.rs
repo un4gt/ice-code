@@ -306,20 +306,30 @@ impl Connection {
                 process_tree: _process_tree,
             ..
         } = self;
+        let root_pid = child.id();
         drop(stdin);
         drop(stdout);
-        match timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
-            Ok(status) => {
-                let status = status?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!(
-                        "Codex app-server exited with {status}"
-                    )))
-                }
+        let (status, forced) = match timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
+            Ok(status) => (status?, false),
+            Err(_) => {
+                tracing::warn!(
+                    root_pid,
+                    timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
+                    "Codex app-server shutdown timed out, requesting termination"
+                );
+                child.start_kill()?;
+                (child.wait().await?, true)
             }
-            Err(_) => child.kill().await,
+        };
+        if !tracing::Span::current().is_none() || forced {
+            tracing::info!(root_pid, %status, forced, "observed Codex app-server exit");
+        }
+        if status.success() || forced {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "Codex app-server exited with {status}"
+            )))
         }
     }
 }

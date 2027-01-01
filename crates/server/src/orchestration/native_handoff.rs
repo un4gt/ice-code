@@ -7,6 +7,7 @@ use ice::{
 };
 use ice_provider::handoff::{NativeHistory, NativeSessionHandoff};
 use std::{io, sync::Arc};
+use tracing::Instrument;
 use uuid::Uuid;
 
 struct Plan {
@@ -138,7 +139,13 @@ impl Orchestration {
                         Some(idle) => idle.take(),
                         None => service.codex_for_project(&plan.thread.project_id).await?,
                     };
-                    provider.release(plan.history()).await
+                    provider
+                        .release(plan.history())
+                        .instrument(tracing::info_span!(
+                            "provider_close", driver = "codex", thread_id = %id,
+                            run_id = %expected_last_run_id, reason = "native_handoff"
+                        ))
+                        .await
                 }
                 .await;
                 let mut store = service.finish_native_operation(&id)?;

@@ -59,6 +59,7 @@ pub struct Claude {
     cwd: PathBuf,
     thread: Option<Thread>,
     active: Option<ActiveTurn>,
+    background_turn: Option<String>,
     events: VecDeque<ProviderEvent>,
     failure: Option<io::Error>,
 }
@@ -104,6 +105,7 @@ impl Claude {
             cwd,
             thread: None,
             active: None,
+            background_turn: None,
             events: VecDeque::new(),
             mcp_servers: serde_json::json!({}),
             orchestration_instructions: None,
@@ -201,9 +203,72 @@ impl Claude {
     pub async fn shutdown(&mut self) -> io::Result<()> {
         self.transport.shutdown().await?;
         self.active = None;
+        self.background_turn = None;
         self.events.clear();
         self.failure = None;
         Ok(())
+    }
+
+    /// True only when the SDK has started a response to a background notification.
+    /// Keep its first frame in the sidecar until the server assigns a new turn.
+    pub async fn wait_for_background_commands(&mut self) -> io::Result<bool> {
+        while let Some(owner) = self.background_turn.as_deref() {
+            match check_error(self.transport.receive().await?)? {
+                Frame::Event {
+                    turn_id,
+                    event: Event::BackgroundWake,
+                } if turn_id == owner => return Ok(true),
+                Frame::Event {
+                    turn_id,
+                    event: Event::BackgroundFinished { failed },
+                } if turn_id == owner => {
+                    self.background_turn = None;
+                    if failed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Claude disconnected while background work was pending",
+                        ));
+                    }
+                }
+                // Late frames from a completed turn cannot update a new one.
+                Frame::Event { .. } => continue,
+                _ => return Err(invalid_frame("Unexpected idle Claude sidecar frame")),
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn continue_wake(&mut self, model: &str) -> io::Result<Turn> {
+        let owner = self
+            .background_turn
+            .as_deref()
+            .ok_or_else(|| invalid_input("Claude has no pending background response"))?;
+        let thread = self
+            .thread
+            .as_ref()
+            .ok_or_else(|| invalid_input("Claude session is no longer available"))?;
+        let turn = Turn {
+            thread_id: thread.id.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+        };
+        self.transport.send(Command::ContinueWake {
+            previous_turn_id: owner,
+            turn_id: &turn.turn_id,
+        })?;
+        self.activate(&turn, Some(model));
+        Ok(turn)
+    }
+
+    fn activate(&mut self, turn: &Turn, model: Option<&str>) {
+        let model = model.or_else(|| self.thread.as_ref()?.model.as_deref());
+        self.context.start(turn, model);
+        self.background_turn = None;
+        self.active = Some(ActiveTurn {
+            turn: turn.clone(),
+            stop_deadline: None,
+            pending: HashMap::new(),
+            projection: events::Projection::default(),
+        });
     }
 
     fn respond(
@@ -251,6 +316,11 @@ impl Claude {
         };
         let turn = &active.turn;
         let projected = match event {
+            Event::SteerReply { .. } => return Ok(()),
+            Event::InputIncluded { message_id } => ProviderEvent::InputIncluded {
+                turn: turn.clone(),
+                message_id,
+            },
             Event::BackgroundReply {
                 request_id,
                 result,
@@ -319,7 +389,15 @@ impl Claude {
                 }
                 ProviderEvent::ApprovalResolved(RequestId::String(id))
             }
-            Event::Finished { status, message } => {
+            Event::BackgroundWake | Event::BackgroundFinished { .. } => return Ok(()),
+            Event::Finished {
+                status,
+                message,
+                background_commands,
+            } => {
+                if background_commands && matches!(status, Outcome::Completed) {
+                    self.background_turn = Some(turn_id.to_owned());
+                }
                 self.finish(match status {
                     Outcome::Completed => TurnStatus::Completed,
                     Outcome::Interrupted => TurnStatus::Interrupted,
@@ -360,6 +438,10 @@ impl ActiveTurn {
 }
 
 impl Provider for Claude {
+    fn has_running_background_commands(&self) -> bool {
+        self.background_turn.is_some()
+    }
+
     fn context_usage(&self, thread_id: &str) -> Option<&ice::orchestration::ContextUsage> {
         self.context.get(thread_id)
     }
@@ -431,19 +513,7 @@ impl Provider for Claude {
             if effort.is_some_and(|effort| !protocol::EFFORTS.contains(&effort)) {
                 return Err(invalid_input("Unsupported Claude reasoning effort"));
             }
-            if request.files.len() > MAX_ATTACHMENTS {
-                return Err(invalid_input(
-                    "Claude accepts up to eight attachments per turn",
-                ));
-            }
-            let files = request
-                .files
-                .iter()
-                .map(|file| protocol::File {
-                    path: &file.path,
-                    image: file.image,
-                })
-                .collect();
+            let files = prompt_files(request.files)?;
             let text;
             let prompt = if request.context.is_empty() {
                 request.text
@@ -480,30 +550,73 @@ impl Provider for Claude {
                 system_instructions: self.orchestration_instructions.as_deref(),
                 output_instructions: request.output_instructions,
             })?;
-            self.context
-                .start(&turn, request.model.or(thread.model.as_deref()));
-            self.active = Some(ActiveTurn {
-                turn: turn.clone(),
-                stop_deadline: None,
-                pending: HashMap::new(),
-                projection: events::Projection::default(),
-            });
+            self.activate(&turn, request.model);
             Ok(turn)
         })
     }
 
     fn steer_turn<'a>(
         &'a mut self,
-        _turn: &'a Turn,
-        _message_id: &'a str,
-        _text: &'a str,
-        _files: &'a [FileInput],
+        turn: &'a Turn,
+        message_id: &'a str,
+        text: &'a str,
+        files: &'a [FileInput],
     ) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(async {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Claude requires a new turn for follow-up messages",
-            ))
+        Box::pin(async move {
+            if !self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.turn == *turn && active.stop_deadline.is_none())
+                || self.failure.is_some()
+            {
+                return Err(invalid_input(
+                    "Claude is no longer accepting follow-ups for this turn",
+                ));
+            }
+            self.transport.send(Command::Steer {
+                turn_id: &turn.turn_id,
+                message_id,
+                text,
+                files: prompt_files(files)?,
+            })?;
+            // The server removes a queued message on success. Wait for the sidecar
+            // to prepare attachments and write to the live query, not for a model reply.
+            let deadline = Instant::now() + PROBE_TIMEOUT;
+            loop {
+                let frame =
+                    receive_before(&mut self.transport, deadline, "submitting a follow-up").await;
+                let result = match frame {
+                    Ok(Frame::Event {
+                        turn_id,
+                        event:
+                            Event::SteerReply {
+                                message_id: id,
+                                error,
+                            },
+                    }) if turn_id == turn.turn_id && id == message_id => {
+                        return match error {
+                            Some(message) => {
+                                Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+                            }
+                            None => Ok(()),
+                        };
+                    }
+                    Ok(Frame::Event { turn_id, event }) => self.project(&turn_id, event),
+                    Ok(_) => Err(invalid_frame("Unexpected Claude follow-up response")),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    // The normal event reader must still close the failed turn.
+                    let submission = io::Error::new(error.kind(), error.to_string());
+                    self.failure = Some(error);
+                    return Err(submission);
+                }
+                if self.active.is_none() {
+                    return Err(invalid_input(
+                        "Claude finished before accepting the follow-up",
+                    ));
+                }
+            }
         })
     }
 
@@ -588,6 +701,21 @@ impl Provider for Claude {
     }
 }
 
+fn prompt_files(files: &[FileInput]) -> io::Result<Vec<protocol::File<'_>>> {
+    if files.len() > MAX_ATTACHMENTS {
+        return Err(invalid_input(
+            "Claude accepts up to eight attachments per message",
+        ));
+    }
+    Ok(files
+        .iter()
+        .map(|file| protocol::File {
+            path: &file.path,
+            image: file.image,
+        })
+        .collect())
+}
+
 fn prompt_with_context(request: &TurnRequest<'_>) -> String {
     use std::fmt::Write as _;
 
@@ -629,8 +757,8 @@ async fn boot(
     #[cfg(not(windows))]
     let cli = located.program.clone();
     runtime.resolved_path = Some(cli.clone());
-    let sidecar = locate_sidecar(config, &resources)?;
-    let node = locate_node(config, &sidecar, &resources, &mut located).await?;
+    let runtime_source = locate_sidecar(config, &resources)?;
+    let node = locate_node(config, runtime_source.sdk_entry(), &resources, &mut located).await?;
     let mut command = command::configured(node.as_os_str())?;
     located.apply(&mut command);
     discovery::apply_environment(&config.settings, &mut command)?;
@@ -641,24 +769,22 @@ async fn boot(
         );
     }
     let args = ice::provider::instance::launch_arguments(&config.settings.launch_args);
-    // A managed install can outlive the binary that installed its SDK. Keep
-    // the wire peer at the host's version while reusing the installed SDK.
-    let bridge = if config.sidecar_path.is_none() {
-        let dir = tempfile::tempdir()?;
-        for (name, source) in [
-            ("sidecar.mjs", include_str!("sidecar/sidecar.mjs")),
-            ("sdk.mjs", include_str!("sidecar/sdk.mjs")),
-            ("input.mjs", include_str!("sidecar/input.mjs")),
-        ] {
-            std::fs::write(dir.path().join(name), source)?;
+    let bridge = match runtime_source {
+        Sidecar::Script(entry) => {
+            if config.sidecar_path.is_none() {
+                command.env_remove("ICE_CLAUDE_SDK_ENTRY");
+            }
+            command.arg(entry);
+            None
         }
-        command
-            .env("ICE_CLAUDE_SDK_ENTRY", &sidecar)
-            .arg(dir.path().join("sidecar.mjs"));
-        Some(dir)
-    } else {
-        command.arg(&sidecar);
-        None
+        Sidecar::Embedded { sdk_entry } => {
+            let dir = tempfile::tempdir()?;
+            setup::write_scripts(dir.path())?;
+            command
+                .env("ICE_CLAUDE_SDK_ENTRY", sdk_entry)
+                .arg(dir.path().join("sidecar.mjs"));
+            Some(dir)
+        }
     };
     command.current_dir(cwd);
 
@@ -774,13 +900,29 @@ fn working_directory(cwd: &Path) -> io::Result<PathBuf> {
     Ok(cwd)
 }
 
-fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+enum Sidecar {
+    Script(PathBuf),
+    Embedded { sdk_entry: PathBuf },
+}
+
+impl Sidecar {
+    fn sdk_entry(&self) -> &Path {
+        match self {
+            Self::Script(entry) | Self::Embedded { sdk_entry: entry } => entry,
+        }
+    }
+}
+
+fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<Sidecar> {
     if let Some(path) = &config.sidecar_path {
-        return existing_file(path::absolute(path)?, "Claude sidecar");
+        return existing_file(path::absolute(path)?, "Claude sidecar").map(Sidecar::Script);
     }
     let packaged = resources.join("sidecar.mjs");
     if packaged.is_file() {
-        return Ok(packaged);
+        return Ok(Sidecar::Embedded {
+            sdk_entry: packaged,
+        });
     }
     if let Some(root) = &config.managed_runtime
         && let Some(entry) = setup::installed(root)
@@ -790,7 +932,7 @@ fn locate_sidecar(config: &Config, resources: &Path) -> io::Result<PathBuf> {
     if cfg!(debug_assertions) {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/sidecar.mjs");
         if source.is_file() && source.with_file_name("node_modules").is_dir() {
-            return Ok(source);
+            return Ok(Sidecar::Embedded { sdk_entry: source });
         }
     }
     Err(io::Error::new(io::ErrorKind::NotFound, setup::REQUIRED))

@@ -192,7 +192,7 @@ struct Store {
     active: HashMap<Uuid, ActiveRun>,
     native_operations: std::collections::HashSet<String>,
     idle_codex: HashMap<String, codex_sessions::Idle>,
-    idle_acp: HashMap<String, native_sessions::LiveAcp>,
+    idle_native: HashMap<String, native_sessions::LiveNative>,
     shutting_down: bool,
     secret_waiters: HashMap<Uuid, usize>,
     claude_setup: HashMap<String, crate::provider::claude::setup::Status>,
@@ -355,7 +355,7 @@ impl Orchestration {
                 active: HashMap::new(),
                 native_operations: Default::default(),
                 idle_codex: HashMap::new(),
-                idle_acp: HashMap::new(),
+                idle_native: HashMap::new(),
                 shutting_down: false,
                 secret_waiters: HashMap::new(),
                 claude_setup: HashMap::new(),
@@ -1278,7 +1278,7 @@ impl Orchestration {
         }
         self.workflows.shutdown().await;
         let mut changes = self.subscribe();
-        let (idle, idle_acp) = self
+        let (idle, idle_native) = self
             .lock()
             .map(|mut store| {
                 store.shutting_down = true;
@@ -1287,7 +1287,7 @@ impl Orchestration {
                 }
                 (
                     std::mem::take(&mut store.idle_codex),
-                    std::mem::take(&mut store.idle_acp),
+                    std::mem::take(&mut store.idle_native),
                 )
             })
             .unwrap_or_default();
@@ -1305,11 +1305,16 @@ impl Orchestration {
                 }
             }
         });
-        let close_idle =
-            futures_util::future::join_all(idle.into_values().map(|idle| idle.close()));
-        let close_acp =
-            futures_util::future::join_all(idle_acp.into_values().map(|idle| idle.close()));
-        let _ = tokio::join!(wait_active, close_idle, close_acp);
+        let close_idle = futures_util::future::join_all(
+            idle.into_iter()
+                .map(|(id, idle)| idle.close(id, "server_shutdown")),
+        );
+        let close_native = futures_util::future::join_all(
+            idle_native
+                .into_iter()
+                .map(|(id, idle)| idle.close(id, "server_shutdown")),
+        );
+        let _ = tokio::join!(wait_active, close_idle, close_native);
         self.native_providers.shutdown().await;
         let _ = tokio::join!(terminals, previews);
         if let Ok(mut mcp) = self.mcp.lock() {
@@ -2017,23 +2022,26 @@ impl Orchestration {
     }
 
     fn publish(&self, store: &mut Store, draft: Workspace) -> u64 {
-        for (_, idle) in store.idle_codex.extract_if(|id, _| {
-            draft.threads.get(id).is_none_or(|thread| {
-                thread.metadata.archived_at.is_some()
-                    || thread.model.instance_id != CODEX_INSTANCE
-                    || thread.native_id.is_none()
-            })
-        }) {
-            self.runtime.spawn(idle.close());
+        let stale_reason = |id: &str, instance: &str| match draft.threads.get(id) {
+            None => Some("thread_deleted"),
+            Some(thread) if thread.metadata.archived_at.is_some() => Some("thread_archived"),
+            Some(thread) if thread.model.instance_id != instance => Some("provider_changed"),
+            Some(thread) if thread.native_id.is_none() => Some("session_reset"),
+            _ => None,
+        };
+        for (id, idle) in store
+            .idle_codex
+            .extract_if(|id, _| stale_reason(id, CODEX_INSTANCE).is_some())
+        {
+            let reason = stale_reason(&id, CODEX_INSTANCE).unwrap_or("stale");
+            self.runtime.spawn(idle.close(id, reason));
         }
-        for (_, idle) in store.idle_acp.extract_if(|id, idle| {
-            draft.threads.get(id).is_none_or(|thread| {
-                thread.metadata.archived_at.is_some()
-                    || thread.model.instance_id != idle.instance
-                    || thread.native_id.is_none()
-            })
-        }) {
-            self.runtime.spawn(idle.close());
+        for (id, idle) in store
+            .idle_native
+            .extract_if(|id, idle| stale_reason(id, &idle.instance).is_some())
+        {
+            let reason = stale_reason(&id, &idle.instance).unwrap_or("stale");
+            self.runtime.spawn(idle.close(id, reason));
         }
         let stale_previews = self.previews.take_stale(|id| {
             draft

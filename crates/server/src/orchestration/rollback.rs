@@ -133,7 +133,7 @@ impl Orchestration {
             (plan, store.idle_codex.remove(id))
         };
         if let Some(idle) = idle {
-            idle.close().await;
+            idle.close(id.to_owned(), "rollback").await;
         }
         let result = async {
             let mut provider = self.codex_for_project(&plan.project).await?;

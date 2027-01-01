@@ -92,6 +92,115 @@ async fn acp_thread_keeps_its_instance_and_live_session_across_turns() -> io::Re
     result
 }
 
+async fn claude_fixture(root: &Path) -> io::Result<std::sync::Arc<Orchestration>> {
+    let config = ConfigFile::new(root.join("config.toml"));
+    let bridge =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../providers/claude/src/fixtures/sidecar.mjs");
+    let providers = json!({
+        "codex": {"driver":"codex", "enabled":false},
+        "opencode": {"driver":"opencode", "enabled":false},
+        "antigravity": {"driver":"antigravity", "enabled":false},
+        "pi": {"driver":"pi", "enabled":false},
+        "claude": {"driver":"claude", "enabled":true, "claude_path":bridge, "sidecar_path":bridge},
+    });
+    config.update_section("providers", providers, |_| Ok(()))?;
+    let service = Orchestration::open_with_config(root, config)?;
+    let result = async {
+        service.refresh_catalog().await;
+        service.edit(|workspace| {
+            workspace.add_project("p".into(), root.into(), "Test".into(), None)?;
+            workspace.open_thread(
+                "t".into(),
+                "p".into(),
+                "Server".into(),
+                ModelSelection {
+                    instance_id: "claude".into(),
+                    model: "custom".into(),
+                },
+            )?;
+            Ok(())
+        })?;
+        Ok::<_, io::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        service.shutdown().await;
+        return Err(error);
+    }
+    Ok(service)
+}
+
+#[tokio::test]
+async fn claude_build_wake_uses_a_separate_turn_and_preserves_approval() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let service = claude_fixture(workspace.path()).await?;
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut changes = service.subscribe();
+        service.send("t", prompt("watch build"))?;
+        loop {
+            let runs = service.read(|w| w.threads["t"].runs.clone())?;
+            if let [first, wake] = runs.as_slice() {
+                assert_eq!(first.status, RunStatus::Completed);
+                assert!(first.approvals.is_empty());
+                if let Some(approval) = wake.approvals.first() {
+                    assert_eq!(approval.prompt.detail.as_deref(), Some("check build"));
+                    service.respond_to_approval("t", wake.id, approval.id, true)?;
+                    let native = completed(&service, "t").await?;
+                    let runs = service.read(|w| w.threads["t"].runs.clone())?;
+                    assert_eq!(runs.len(), 2);
+                    assert_eq!(runs[0].provider_thread_id, runs[1].provider_thread_id);
+                    assert_ne!(runs[0].provider_turn_id, runs[1].provider_turn_id);
+                    assert_eq!(runs[1].replies[0].text, "build checked");
+                    let transcript = workspace.path().join(format!("fixture-{native}.txt"));
+                    assert_eq!(fs::read_to_string(transcript)?, "watch build\n");
+                    return Ok::<_, io::Error>(());
+                }
+            }
+            changes.changed().await.map_err(io::Error::other)?;
+        }
+    })
+    .await;
+    service.shutdown().await;
+    result.map_err(io::Error::other)?
+}
+
+#[tokio::test]
+async fn claude_shell_survives_turns_but_releases_its_owner_on_archive() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let service = claude_fixture(root).await?;
+    let result = async {
+        for text in ["serve", "check server"] {
+            service.send("t", prompt(text))?;
+            completed(&service, "t").await?;
+            assert!(service.lock()?.idle_native["t"].idle.is_none());
+        }
+        let owners = fs::read_to_string(root.join("server-owner"))?;
+        let pids: Vec<_> = owners.lines().collect();
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pids[0], pids[1]);
+        assert!(!root.join("server-closed").exists());
+        service.edit(|workspace| {
+            workspace.thread_mut("t")?.metadata.archived_at = Some(ice::orchestration::timestamp());
+            Ok(())
+        })?;
+        assert!(!service.lock()?.idle_native.contains_key("t"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fs::read_to_string(root.join("server-closed"))
+                .is_ok_and(|owner| owner.trim() == pids[0])
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+    .await;
+    service.shutdown().await;
+    result
+}
+
 fn prompt(text: &str) -> Prompt {
     Prompt {
         id: Uuid::new_v4().to_string(),
@@ -291,8 +400,8 @@ async fn daemons_survive_idle_expiry_and_cache_pressure_until_the_last_command_e
         }
         {
             let store = service.lock()?;
-            assert_eq!(store.idle_acp.len(), super::MAX_IDLE_ACP + 1);
-            assert!(store.idle_acp["preview"].idle.is_none());
+            assert_eq!(store.idle_native.len(), super::MAX_IDLE_ACP + 1);
+            assert!(store.idle_native["preview"].idle.is_none());
         }
         let expire = async || {
             tokio::time::pause();
@@ -301,10 +410,10 @@ async fn daemons_survive_idle_expiry_and_cache_pressure_until_the_last_command_e
             tokio::task::yield_now().await;
         };
         expire().await;
-        assert_eq!(service.lock()?.idle_acp.len(), 1);
+        assert_eq!(service.lock()?.idle_native.len(), 1);
         service.send("preview", prompt("stop watcher"))?;
         completed(&service, "preview").await?;
-        assert!(service.lock()?.idle_acp["preview"].idle.is_none());
+        assert!(service.lock()?.idle_native["preview"].idle.is_none());
 
         let mut changes = service.subscribe();
         service.send("preview", prompt("finish after reply"))?;
@@ -323,16 +432,16 @@ async fn daemons_survive_idle_expiry_and_cache_pressure_until_the_last_command_e
             }
         })
         .await??;
-        assert!(service.lock()?.idle_acp["preview"].idle.is_some());
+        assert!(service.lock()?.idle_native["preview"].idle.is_some());
         expire().await;
-        assert!(service.lock()?.idle_acp.is_empty());
+        assert!(service.lock()?.idle_native.is_empty());
 
         open("gone", "start daemons")?;
         completed(&service, "gone").await?;
         service.send("gone", prompt("disconnect"))?;
         completed(&service, "gone").await?;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while service.lock()?.idle_acp.contains_key("gone") {
+            while service.lock()?.idle_native.contains_key("gone") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok::<_, io::Error>(())
