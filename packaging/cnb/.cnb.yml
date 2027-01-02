@@ -1,9 +1,11 @@
 # 放在 code-with-magic/ice-code-releases 的 main 分支根目录。
 # GitHub 发布成功后通过 StartBuild 传入 ICE_RELEASE_TAG。
-# 只使用 CNB 自动注入的临时令牌，无需填写密钥。
+# GitHub 只读令牌来自密钥仓库，CNB 发布使用平台注入的 CNB_TOKEN。
 main:
   api_trigger_ice_nightly:
     - name: mirror-nightly
+      imports:
+        - https://cnb.cool/code-with-magic/ice-code-secrets/-/blob/main/ice-nightly.yml
       lock:
         key: ice-code-nightly
         expires: 3600
@@ -138,14 +140,18 @@ main:
                 return tuple(map(int, match.groups()))
 
 
-            def public(url, path=None, fallback=None):
-                # 公开下载不带 CNB_TOKEN，包括 GitHub 跳转到的附件地址。
+            def fetch(url, path=None, fallback=None):
                 for delay in (2, 5, 10, None):
-                    headers = {"User-Agent": "IceCode-Nightly-Mirror"}
+                    request = Request(url, headers={"User-Agent": "IceCode-Nightly-Mirror"})
                     if url.startswith(GITHUB + "/releases/assets/"):
-                        headers["Accept"] = "application/octet-stream"
+                        request.add_header("Accept", "application/octet-stream")
+                    elif url.startswith((GITHUB + "/releases/tags/", GITHUB + "/releases?")):
+                        # Never forward the metadata credential to a redirected URL.
+                        token = os.environ.get("ICE_GITHUB_READ_TOKEN", "").strip()
+                        if token:
+                            request.add_unredirected_header("Authorization", f"Bearer {token}")
                     try:
-                        with urlopen(Request(url, headers=headers), timeout=60) as response:
+                        with urlopen(request, timeout=60) as response:
                             if path is None:
                                 return response.read()
                             digest = hashlib.sha256()
@@ -169,7 +175,7 @@ main:
 
 
             def github(path):
-                return json.loads(public(GITHUB + path))
+                return json.loads(fetch(GITHUB + path))
 
 
             def latest():
@@ -185,8 +191,8 @@ main:
 
             def download(asset, path=None):
                 print(f"Downloading {asset['name']}")
-                url = f"{GITHUB}/releases/assets/{int(asset['id'])}"
-                data = public(url, path, asset["browser_download_url"])
+                fallback = f"{GITHUB}/releases/assets/{int(asset['id'])}"
+                data = fetch(asset["browser_download_url"], path, fallback)
                 size = path.stat().st_size if path else len(data)
                 digest = data if path else "sha256:" + hashlib.sha256(data).hexdigest()
                 if size != asset["size"] or digest != asset["digest"]:
@@ -219,7 +225,7 @@ main:
                 matches = True
                 for name in FEEDS:
                     try:
-                        data = public(f"{DOWNLOAD}/ice-nightly/{name}")
+                        data = fetch(f"{DOWNLOAD}/ice-nightly/{name}")
                     except HTTPError as error:
                         if error.code != 404:
                             raise
@@ -246,7 +252,7 @@ main:
                 if release.get("draft") or any(sizes.get(n) != a["size"] for n, a in files.items()):
                     return False
                 try:
-                    data = public(f"{DOWNLOAD}/{tag}/SHA256SUMS")
+                    data = fetch(f"{DOWNLOAD}/{tag}/SHA256SUMS")
                 except HTTPError as error:
                     if error.code != 404:
                         raise
@@ -260,6 +266,10 @@ main:
                 tag = os.environ["ICE_RELEASE_TAG"]
                 if not NIGHTLY.fullmatch(tag):
                     raise ValueError("Expected an ICE Code nightly tag")
+                if os.environ.get("ICE_GITHUB_READ_TOKEN", "").strip():
+                    print("Using authenticated GitHub release metadata requests.")
+                else:
+                    print("ICE_GITHUB_READ_TOKEN is missing. Using the public GitHub API limit.")
                 release = github(f"/releases/tags/{tag}")
                 if release["draft"] or not release["prerelease"] or release["tag_name"] != tag:
                     raise ValueError("Expected the published GitHub nightly for this event")

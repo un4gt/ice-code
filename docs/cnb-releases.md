@@ -2,6 +2,22 @@
 
 [GitHub](https://github.com/un4gt/ice-code/releases) 负责构建和首次发布。发布成功后，`notify-cnb` 调用一次 [StartBuild](https://api.cnb.cool/#/operations/StartBuild)，把完整标签作为 `ICE_RELEASE_TAG` 传给 [CNB](https://cnb.cool/code-with-magic/ice-code-releases/-/releases)。GitHub 收到构建号就结束任务。CNB 负责下载、校验和上传附件，保留同版本的发布说明。没有定时轮询，也不复制源码或提交历史。
 
+## 配置 GitHub 只读令牌
+
+CNB 的共享出口可能耗尽 GitHub 匿名 API 配额。镜像使用 `ICE_GITHUB_READ_TOKEN` 查询指定标签和最新 Nightly，附件优先走公开下载地址。令牌不会随重定向发送，也不会用于附件下载、CNB 接口或上传。
+
+1. 创建 [GitHub 细粒度访问令牌](https://github.com/settings/personal-access-tokens/new)，只选 `un4gt/ice-code`，授予 `Contents` 读取权限，设置有效期。镜像无需访问 Web 或 Mobile 仓库。
+2. 用 CNB 网页在[密钥仓库](https://cnb.cool/code-with-magic/ice-code-secrets)的 `main` 分支根目录创建 `ice-nightly.yml`。先确认仓库类型为 `Secret`。只在这个文件中替换占位值。
+
+   ```yaml
+   allow_slugs: "code-with-magic/ice-code-releases"
+   allow_branches: "main"
+   allow_events: "api_trigger_ice_nightly"
+   ICE_GITHUB_READ_TOKEN: "替换为 GitHub 只读令牌"
+   ```
+
+3. 确认[引用范围](https://docs.cnb.cool/zh/build/file-reference.html)只包含上述仓库、分支和事件。保护发布仓库的 `main` 分支，公开的 `.cnb.yml` 只引用密钥文件地址。轮换令牌时只更新密钥文件。
+
 ## 首次启用
 
 1. 把 [单文件配置](../packaging/cnb/.cnb.yml) 复制到 [CNB 发布仓库](https://cnb.cool/code-with-magic/ice-code-releases) 的 `main` 分支根目录，文件名为 `.cnb.yml`。提交文件不会触发同步。只有 `api_trigger_ice_nightly` 事件会执行。以后修改此模板时也要同步到 CNB。
@@ -20,6 +36,8 @@ git config --show-origin --get user.email
 `--local` 影响整个本地仓库里的提交。若同一个克隆关联两个远端，推送时不会按远端重新署名。同步任务使用 API 令牌，不依赖上述两项。
 
 ## 更新与验证
+
+- 更换令牌或流水线配置后，可用已同步的最新标签再触发一次 `api_trigger_ice_nightly`。确认日志包含 `Using authenticated GitHub release metadata requests.` 和 `Already synchronized. No package downloads.`。密钥文件路径错误或无权引用时应先检查 CNB 的导入错误。变量为空时脚本会告警并使用匿名 API 配额。
 
 - 新版本先上传至同名版本标签。确认附件和大小后，才更新 `ice-nightly` 标签下的两个 Velopack 清单。公开客户端无需访问需要令牌的 CNB 版本列表。补传旧版本不会将渠道退回旧版。
 - Windows 读取系统国家或地区，Linux 按 `LC_ALL`、`LC_ADDRESS`、`LANG` 的顺序读取首个非空值。地区为 `CN` 的 Desktop Nightly 优先使用 CNB，不调用 IP 定位。可以在进程启动前设置 `ICE_UPDATE_SOURCE=github` 或 `ICE_UPDATE_SOURCE=cnb` 覆盖地区选择。Stable 保留 GitHub。
