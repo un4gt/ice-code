@@ -6,7 +6,7 @@ use ice::orchestration::{
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{CODEX_INSTANCE, Orchestration};
+use super::{CODEX_INSTANCE, Orchestration, ProviderDriver, registry};
 use crate::provider::codex::{activity, subagents};
 
 impl Orchestration {
@@ -21,17 +21,67 @@ impl Orchestration {
                 "Invalid subagent path",
             ));
         }
-        let antigravity = self.read(|w| {
-            let thread = w.threads.get(thread_id).filter(|t| !t.is_side_chat())?;
-            let catalog = self.catalog.borrow();
-            let provider = catalog.get(&thread.model.instance_id)?;
-            (provider.driver == crate::local::ProviderDriver::Antigravity).then_some((
-                thread.native_id.clone()?,
-                thread.model.clone(),
-                provider.runtime.environment_auth,
-            ))
+        let (thread, cwd) = self
+            .read(|workspace| {
+                let thread = workspace
+                    .threads
+                    .get(thread_id)
+                    .filter(|t| !t.is_side_chat())?;
+                let project = workspace.projects.get(&thread.project_id)?;
+                let cwd = thread
+                    .metadata
+                    .worktree_path
+                    .as_ref()
+                    .unwrap_or(&project.root);
+                Some((thread.clone(), cwd.clone()))
+            })?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "Parent conversation not found")
+            })?;
+        let model = thread.model.clone();
+        let (driver, environment_auth) = self
+            .catalog
+            .borrow()
+            .get(&model.instance_id)
+            .map(|provider| (provider.driver, provider.runtime.environment_auth))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "The parent conversation's provider is unavailable",
+                )
+            })?;
+        let native = thread.native_id.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "The parent conversation has no native session",
+            )
         })?;
-        if let Some((native, model, environment_auth)) = antigravity {
+        if driver == ProviderDriver::Claude {
+            let agent = claude_agent(&thread.subagents, &native, path)?;
+            let children = thread
+                .subagents
+                .iter()
+                .filter(|child| child.parent.as_deref() == Some(&agent.id))
+                .cloned()
+                .collect();
+            let view = subagent_view(agent, &model, None, children)?;
+            let status = agent.status;
+            let config = registry::instances(&self.config)?
+                .remove(&model.instance_id)
+                .filter(|config| config.driver == ProviderDriver::Claude)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "Claude configuration is unavailable",
+                    )
+                })?;
+            return tokio::task::spawn_blocking(move || {
+                crate::agent_sessions::claude_subagent(&config, &cwd, &native, view, status)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        }
+        if driver == ProviderDriver::Antigravity {
             use crate::provider::antigravity::profile;
             let profile =
                 profile::active_root(self.userdata(), &model.instance_id, environment_auth)
@@ -43,28 +93,21 @@ impl Orchestration {
             .await
             .map_err(io::Error::other)?;
         }
-        let (mut parent, model, mut agents, project_id) = self
-            .read(|workspace| {
-                let thread = workspace.threads.get(thread_id).filter(|thread| {
-                    !thread.is_side_chat() && thread.model.instance_id == CODEX_INSTANCE
-                })?;
-                Some((
-                    thread.native_id.clone()?,
-                    thread.model.clone(),
-                    thread.subagents.clone(),
-                    thread.project_id.clone(),
-                ))
-            })?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Thread has no Codex history")
-            })?;
+        if driver != ProviderDriver::Codex || model.instance_id != CODEX_INSTANCE {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This provider does not support opening native subagent conversations",
+            ));
+        }
+        let mut parent = native;
+        let mut agents = thread.subagents.clone();
         let root = parent.clone();
         let is_subagent = |agent: &Subagent| {
             agent.id != root && agent.id != thread_id && agent.path.as_deref() != Some("/root")
         };
         agents.retain(is_subagent);
         let root_history = agents.clone();
-        let mut provider = self.codex_for_project(&project_id).await?;
+        let mut provider = self.codex_for_project(&thread.project_id).await?;
         let result = async {
             let mut selected = None;
             for id in path {
@@ -76,12 +119,11 @@ impl Orchestration {
                     observed.retain(is_subagent);
                     record_subagents(&mut agents, observed, true);
                 }
-                let agent = agents.iter().find(is_child).cloned().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Subagent is missing from this conversation",
-                    )
-                })?;
+                let agent = agents
+                    .iter()
+                    .find(is_child)
+                    .cloned()
+                    .ok_or_else(missing_agent)?;
                 let history = provider.read_thread(id).await?;
                 agents = subagents::history(id, &history);
                 agents.retain(is_subagent);
@@ -105,17 +147,47 @@ impl Orchestration {
     }
 }
 
-fn project(
+// Claude stores nested agents in the same session directory. Only follow
+// relationships observed by this conversation, never an arbitrary file ID.
+fn claude_agent<'a>(
+    agents: &'a [Subagent],
+    native: &str,
+    path: &[String],
+) -> io::Result<&'a Subagent> {
+    let mut selected = None;
+    for id in path {
+        let agent = agents
+            .iter()
+            .find(|agent| agent.id == *id)
+            .ok_or_else(missing_agent)?;
+        let parent = agent.parent.as_deref();
+        if parent != selected.map(|agent: &Subagent| agent.id.as_str())
+            && !(selected.is_none() && parent == Some(native))
+        {
+            return Err(missing_agent());
+        }
+        selected = Some(agent);
+    }
+    selected.ok_or_else(missing_agent)
+}
+
+fn missing_agent() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "Subagent is missing from this conversation",
+    )
+}
+
+fn subagent_view(
     agent: &Subagent,
     model: &ModelSelection,
-    history: Value,
+    name: Option<&str>,
     children: Vec<Subagent>,
 ) -> io::Result<Thread> {
     // Project provider history into the same transcript model without creating a mutable Ice thread.
     let mut workspace = Workspace::default();
     workspace.add_project("agent".into(), Default::default(), "Subagent".into(), None)?;
-    let title = history["name"]
-        .as_str()
+    let title = name
         .filter(|name| !name.trim().is_empty())
         .or(agent.title.as_deref())
         .unwrap_or("Subagent");
@@ -131,6 +203,16 @@ fn project(
         .ok_or_else(|| io::Error::other("Could not read subagent"))?;
     thread.native_id = Some(agent.id.clone());
     thread.subagents = children;
+    Ok(thread)
+}
+
+fn project(
+    agent: &Subagent,
+    model: &ModelSelection,
+    history: Value,
+    children: Vec<Subagent>,
+) -> io::Result<Thread> {
+    let mut thread = subagent_view(agent, model, history["name"].as_str(), children)?;
     if let Some(turns) = history["turns"].as_array() {
         for turn in turns {
             let Some(id) = turn["id"].as_str() else {

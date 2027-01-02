@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use ice::orchestration::{
-    Activity, ActivityKind, ActivityStatus, Subagent, SubagentStatus, TokenUsage,
+    Activity, ActivityKind, ActivityStatus, Run, Subagent, SubagentStatus, TokenUsage,
 };
 use serde_json::Value;
 
 use ice_provider::{DETAIL_BYTES, ProviderEvent, Turn, TurnStatus};
 
 #[derive(Default)]
-pub(super) struct Projection {
+pub struct Projection {
     message_id: Option<String>,
     request_started: i64,
     request_ttl: Option<i64>,
@@ -35,6 +35,34 @@ struct TextBlock {
 }
 
 impl Projection {
+    /// Replay visible blocks from an already validated Claude transcript.
+    /// Child usage, cache updates and instructions must not reach the parent.
+    pub fn replay_message(&mut self, run: &mut Run, record: &Value, at: &str) {
+        let turn = Turn {
+            thread_id: run.provider_thread_id.clone().unwrap_or_default(),
+            turn_id: run.message_id.clone(),
+        };
+        let mut events = VecDeque::new();
+        match record["type"].as_str() {
+            Some("assistant") => self.assistant(&turn, record, &mut events),
+            Some("user") => self.tool_results(&turn, &record["message"]["content"], &mut events),
+            _ => return,
+        }
+        for event in events {
+            match event {
+                ProviderEvent::Activity { item, .. } => run.record_activity(item),
+                ProviderEvent::TextCompleted { item_id, text, .. } => {
+                    run.update_reply(item_id, &text, true);
+                    if let Some(reply) = run.replies.last_mut() {
+                        reply.created_at = at.to_owned();
+                        reply.updated_at = at.to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn message(
         &mut self,
         turn: &Turn,

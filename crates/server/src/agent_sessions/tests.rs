@@ -25,6 +25,133 @@ fn environment(dir: &Path) -> io::Result<Session> {
 }
 
 #[tokio::test]
+async fn claude_subagent_opens_only_its_own_native_messages_and_tools() -> io::Result<()> {
+    use ice::orchestration::{ActivityStatus, Subagent, SubagentStatus};
+    use serde_json::json;
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let session = environment(dir.path())?;
+    let native = Uuid::new_v4().to_string();
+    let home = dir.path().join("claude-home");
+    fs::write(
+        session.0.config.path(),
+        format!(
+            "[providers.claude]\ndriver='claude'\nhome_path='{}'\n",
+            home.display()
+        ),
+    )?;
+    session.0.edit(|ws| {
+        ws.open_thread(
+            "parent".into(),
+            "project".into(),
+            "Review".into(),
+            ModelSelection {
+                instance_id: "claude".into(),
+                model: "sonnet".into(),
+            },
+        )?;
+        let thread = ws.thread_mut("parent")?;
+        thread.native_id = Some(native.clone());
+        thread.subagents = vec![
+            Subagent {
+                id: "a123".into(),
+                title: Some("Altitude review".into()),
+                path: None,
+                parent: None,
+                model: None,
+                status: SubagentStatus::Running,
+            },
+            Subagent {
+                id: "a456".into(),
+                title: Some("Nested".into()),
+                path: None,
+                parent: Some("a123".into()),
+                model: None,
+                status: SubagentStatus::Pending,
+            },
+        ];
+        Ok(())
+    })?;
+    let path = ["a123".to_owned()];
+    let pending = session.subagent_thread("parent", &path).await?;
+    assert_eq!(pending.runs[0].status, RunStatus::Running);
+    assert_eq!(pending.subagents[0].id, "a456");
+    let nested = session
+        .subagent_thread("parent", &["a123".into(), "a456".into()])
+        .await?;
+    assert_eq!(nested.id, "a456");
+    assert!(
+        session
+            .subagent_thread("parent", &["a456".into()])
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .subagent_thread("parent", &["unknown".into()])
+            .await
+            .is_err()
+    );
+    let project = home.join("projects/other-spelling");
+    let folder = project.join(&native).join("subagents");
+    fs::create_dir_all(&folder)?;
+    fs::write(project.join(format!("{native}.jsonl")), "")?;
+    let file = folder.join("agent-a123.jsonl");
+    let mut body = String::new();
+    for (role, content) in [
+        ("user", json!("Review this diff")),
+        (
+            "assistant",
+            json!([{"type":"thinking","thinking":"hidden"},
+            {"type":"tool_use","name":"Read","id":"tool","input":{"file_path":"src/main.rs"}}]),
+        ),
+        (
+            "user",
+            json!([{"type":"tool_result","tool_use_id":"tool","content":"ok"}]),
+        ),
+        ("assistant", json!([{"type":"text","text":"Looks good"}])),
+    ] {
+        body.push_str(
+            &json!({"sessionId":native,"agentId":"a123","isSidechain":true,
+            "uuid":Uuid::new_v4(),"type":role,"message":{"content":content}})
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    fs::write(&file, format!("{body}{{\"type\":"))?;
+    let child = session.subagent_thread("parent", &path).await?;
+    assert_eq!(child.model.instance_id, "claude");
+    assert_eq!(child.runs.len(), 1);
+    let run = &child.runs[0];
+    assert_eq!(run.status, RunStatus::Running);
+    assert_eq!(run.prompt, "Review this diff");
+    assert_eq!(run.replies[0].text, "Looks good");
+    assert_eq!(run.activities[0].status, ActivityStatus::Completed);
+    assert_eq!(run.activities[0].read_paths, ["src/main.rs"]);
+    assert!(!serde_json::to_string(&child)?.contains("hidden"));
+    session.0.edit(|ws| {
+        ws.thread_mut("parent")?.subagents[0].status = SubagentStatus::Completed;
+        Ok(())
+    })?;
+    fs::write(&file, &body)?;
+    let done = session.subagent_thread("parent", &path).await?;
+    assert_eq!(done.runs[0].status, RunStatus::Completed);
+    for invalid in [
+        body.replace("a123", "a456"),
+        body.replace(&native, &Uuid::new_v4().to_string()),
+    ] {
+        fs::write(&file, invalid)?;
+        assert!(session.subagent_thread("parent", &path).await.is_err());
+    }
+    session
+        .0
+        .read(|ws| assert!(ws.threads["parent"].runs.is_empty()))?;
+    session.0.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn import_origin_survives_a_context_reset_and_instance_change() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let session = environment(dir.path())?;

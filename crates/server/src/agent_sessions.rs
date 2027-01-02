@@ -33,6 +33,7 @@ mod service;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use claude::subagent as claude_subagent;
 pub(crate) use history::{append_native_turns, build_history_runs, imported_thread_id};
 
 const MAX_SESSIONS: usize = 100;

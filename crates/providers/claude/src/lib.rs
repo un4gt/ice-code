@@ -28,6 +28,7 @@ mod protocol;
 pub mod setup;
 mod transport;
 
+pub use events::Projection as TranscriptProjection;
 use protocol::{Command, Event, Frame, Outcome};
 use transport::Transport;
 

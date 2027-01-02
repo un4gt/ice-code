@@ -61,7 +61,15 @@ impl Transcript {
         })
     }
 
-    pub fn records(&self, mut visit: impl FnMut(Value) -> io::Result<()>) -> io::Result<()> {
+    pub fn records(&self, visit: impl FnMut(Value) -> io::Result<()>) -> io::Result<()> {
+        self.read_records(false, visit)
+    }
+
+    pub fn read_records(
+        &self,
+        live: bool,
+        mut visit: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut file = &self.file;
         file.rewind()?;
         let mut reader = BufReader::new(file.take(self.size));
@@ -79,10 +87,12 @@ impl Transcript {
                 return Err(invalid("A session record exceeds 8 MiB"));
             }
             if !line.iter().all(u8::is_ascii_whitespace) {
-                visit(
-                    serde_json::from_slice(&line)
-                        .map_err(|_| invalid("Invalid session JSONL record"))?,
-                )?;
+                match serde_json::from_slice(&line) {
+                    Ok(record) => visit(record)?,
+                    // A running agent can append across the captured file boundary.
+                    Err(error) if live && error.is_eof() && !line.ends_with(b"\n") => return Ok(()),
+                    Err(_) => return Err(invalid("Invalid session JSONL record")),
+                }
             }
         }
         Err(invalid("Too many session records"))

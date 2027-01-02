@@ -7,12 +7,15 @@ use ice::runtime::resolve_path;
 use uuid::Uuid;
 
 use super::{
-    Candidate, History, Source,
+    Candidate, History, ProviderInstanceConfig, Source,
     jsonl::{self, Conversation, Transcript, invalid},
 };
 
-fn projects(ctx: &Source<'_>) -> io::Result<PathBuf> {
-    let settings = ctx.config.resolved_instance_settings()?;
+mod subagent;
+pub(crate) use subagent::subagent;
+
+fn projects(config: &ProviderInstanceConfig) -> io::Result<PathBuf> {
+    let settings = config.resolved_instance_settings()?;
     let directory = |name: &str| -> io::Result<Option<PathBuf>> {
         let selected = settings.environment.iter().find(|v| {
             if cfg!(windows) {
@@ -59,7 +62,7 @@ pub(super) async fn scan(
     ctx: &Source<'_>,
     roots: &[PathBuf],
 ) -> io::Result<Vec<(PathBuf, Candidate)>> {
-    let directory = projects(ctx)?;
+    let directory = projects(ctx.config)?;
     let roots = roots.to_vec();
     tokio::task::spawn_blocking(move || {
         let preferred = roots
@@ -75,7 +78,7 @@ pub(super) async fn scan(
 
 pub(super) async fn read(ctx: &Source<'_>, id: &str) -> io::Result<History> {
     let id = Uuid::parse_str(id).map_err(|_| invalid("Invalid Claude session ID"))?;
-    let directory = projects(ctx)?;
+    let directory = projects(ctx.config)?;
     let root = ctx.root.to_owned();
     tokio::task::spawn_blocking(move || {
         let files = jsonl::files(
