@@ -1047,6 +1047,21 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
             model: None,
         })
         .await?;
+    provider
+        .set_orchestration_instructions("Use delegate_task.")
+        .await?;
+    let entries = [
+        "experimental",
+        "session",
+        &session,
+        "instructions",
+        "entries",
+    ];
+    let attached: Vec<Value> = owned.api.data(owned.api.get(&entries)).await?;
+    assert_eq!(
+        attached,
+        [json!({"key":"ice-code","value":"Use delegate_task."})]
+    );
     timeout(TEST_TIMEOUT, async {
         loop {
             let event = events.next().await?;
@@ -1098,6 +1113,8 @@ async fn native_stdio_handshake_and_persistent_resume() -> io::Result<()> {
     separate.shutdown().await?;
     assert!(!separate.is_running());
     provider.shutdown().await?;
+    let detached: Vec<Value> = owned.api.data(owned.api.get(&entries)).await?;
+    assert!(detached.is_empty());
     owned.shutdown().await?;
 
     let instance = Instance::start(

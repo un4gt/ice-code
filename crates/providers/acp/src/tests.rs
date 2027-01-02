@@ -11,7 +11,11 @@ const QUIET: Duration = Duration::from_millis(100);
 #[tokio::test]
 async fn project_history_replays_only_visible_messages_for_the_selected_session() -> io::Result<()>
 {
-    let mock = Mock::new("resume")?;
+    let mut mock = Mock::new("resume")?;
+    mock.config.env.insert(
+        "ICE_ACP_MOCK_GUIDANCE".into(),
+        history::guidance_block("Example guidance"),
+    );
     let mut agent = mock.connect().await?;
     let list = agent.project_sessions(100).await?;
     assert_eq!(list.len(), 1);
@@ -215,6 +219,32 @@ fn finished(turn: &Turn, status: TurnStatus) -> ProviderEvent {
         turn: turn.clone(),
         status,
     }
+}
+
+#[tokio::test]
+async fn proxy_instructions_follow_http_capability_and_skip_native_commands() -> io::Result<()> {
+    for scenario in ["guidance", "no-http"] {
+        let mock = Mock::new(scenario)?;
+        let mut agent = mock.connect().await?;
+        agent.set_servers(&BTreeMap::from([(
+            "ice-code".to_owned(),
+            json!({"url":"http://127.0.0.1/mcp","headers":{"Authorization":"private-token"}}),
+        )]));
+        agent.set_orchestration_instructions("## ICE Code orchestration\nUse tool_call.".into());
+        let id = mock.open(&mut agent).await?;
+        for text in ["/custom", "first", "next", "/compact", "after compact"] {
+            let turn = start(&mut agent, &id, text).await?;
+            loop {
+                let event = next(&mut agent).await?;
+                if matches!(event, ProviderEvent::TurnFinished { .. }) {
+                    assert_eq!(event, finished(&turn, TurnStatus::Completed));
+                    break;
+                }
+            }
+        }
+        agent.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

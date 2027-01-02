@@ -414,6 +414,15 @@ impl acp::Extension for Launch {
         Some(json!({"antigravity": {"systemPrompt": {"append": prompt::QUESTION_GUIDANCE}}}))
     }
 
+    fn append_instructions(&self, meta: &mut Value, instructions: &str) -> bool {
+        let Value::String(append) = &mut meta["antigravity"]["systemPrompt"]["append"] else {
+            return false;
+        };
+        append.push_str("\n\n");
+        append.push_str(instructions);
+        true
+    }
+
     fn auth_error(&self, error: acp::RpcError, auth_method_id: Option<&str>) -> io::Error {
         auth_error(
             error,

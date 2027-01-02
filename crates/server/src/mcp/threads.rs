@@ -971,7 +971,7 @@ async fn wait(context: &Context<'_>, input: Wait) -> Result<Value> {
                 && task.wake_parent
                 && !task.acknowledged
             {
-                result["next"] = json!(super::orchestrator::COMPLETION_NEXT);
+                result["next"] = super::orchestrator::completion_next(task, id);
             }
             Ok((result, pending))
         })??;

@@ -15,7 +15,19 @@ use crate::orchestration::{
     delegated_status, pending_delegated, task_result_run, task_result_summary,
 };
 
-pub(super) const COMPLETION_NEXT: &str = "The child runs independently. If you need the result, wait for the child thread and read task_status before you finish. Completion cannot reopen a finished turn.";
+pub(super) fn completion_next(task: &DelegatedTask, run: Uuid) -> Value {
+    let wait = json!({
+        "threadId": task.child_thread,
+        "runId": run,
+        "untilDelegatedWorkSettled": true,
+    });
+    let status = json!({"taskId": task.id});
+    Value::String(format!(
+        "If you need this result, call ice_thread_wait {wait}. On timeout, repeat that wait only if still needed. \
+         Handle pending approvals or questions first. Then call task_status {status} before finishing. \
+         Do not sleep or poll task_status. Completion cannot reopen a finished turn."
+    ))
+}
 
 #[derive(Deserialize)]
 struct Capabilities {
@@ -485,7 +497,7 @@ fn result(
             "waitTimedOut":timed_out && finished.is_none(),
         });
         if finished.is_none() && task.wake_parent && approval.is_none() && current.questions.is_empty() {
-            result["next"] = json!(COMPLETION_NEXT);
+            result["next"] = completion_next(task, current.id);
         }
         Ok(result)
     })?.map_err(task_error)?;

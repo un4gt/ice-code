@@ -145,6 +145,11 @@ async function backgroundShellTimeout({ tool_name, tool_input }) {
   };
 }
 
+const agentInstructions = [
+  "For native Claude Agent calls set run_in_background:false. Launch independent foreground reviews together.",
+  "If a native agent is already running in the background, its completion arrives automatically. Do other useful work or yield for the notification. Never run sleep, Start-Sleep, polling commands or timers to wait for an agent.",
+].join(" ");
+
 function optionsFor(run, start, sdk) {
   const mode = MODES[start.permissions];
   if (!mode) throw new Error("Invalid Claude permission mode");
@@ -164,7 +169,12 @@ function optionsFor(run, start, sdk) {
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
-      append: [start.system_instructions, start.output_instructions].filter(Boolean).join("\n\n"),
+      append: [
+        start.system_instructions,
+        agentInstructions,
+        start.mcp_servers?.["ice-code"] && "For background agents use delegate_task instead of a background Agent. Start asynchronous delegates before foreground agents. Only use ice_thread_wait for ICE threads, never for a native Agent task ID.",
+        start.output_instructions,
+      ].filter(Boolean).join("\n\n"),
     },
     includePartialMessages: true,
     permissionMode: start.plan ? "plan" : mode,

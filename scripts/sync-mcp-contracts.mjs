@@ -8,8 +8,8 @@ import { isDeepStrictEqual } from "node:util";
 
 // Use the locked dependencies in the reference pnpm workspace.
 // --list prints each comparison. --write refreshes registered contracts.
+// --audit reports tool and argument descriptions separately from schema drift, without writing.
 // --test checks successful server test responses against the reference result schemas.
-// Intentionally deferred for future implementation: device_* (4), preview_recording_* (2), t3_feedback (1).
 const root = fileURLToPath(new URL("../", import.meta.url));
 const server = path.join(root, "refrence/t3code/apps/server");
 const require = createRequire(path.join(server, "package.json"));
@@ -27,7 +27,21 @@ const results = {};
 const missing = [];
 const seen = new Set();
 const flags = new Set(process.argv.slice(2));
+const audit = flags.has("--audit");
+if (audit && flags.has("--write")) throw new Error("--audit is read-only.");
 let differences = 0;
+let toolDescriptions = 0;
+let parameterDescriptions = 0;
+
+function descriptions(value, prefix = "", result = new Map()) {
+  if (!value || typeof value !== "object") return result;
+  for (const [key, child] of Object.entries(value)) {
+    const field = prefix ? `${prefix}.${key}` : key;
+    if (key === "description" && typeof child === "string") result.set(field, child);
+    else descriptions(child, field, result);
+  }
+  return result;
+}
 
 for (const folder of await fs.readdir(path.join(server, "src/mcp/toolkits"), { withFileTypes: true })) {
   if (!folder.isDirectory()) continue;
@@ -55,6 +69,16 @@ for (const folder of await fs.readdir(path.join(server, "src/mcp/toolkits"), { w
         if (option._tag === "Some") annotations[key] = option.value;
       }
       const definition = { name, description: Tool.getDescription(tool), inputSchema: advertisedJsonSchema(tool), annotations };
+      if (audit) {
+        const local = descriptions(catalog[name]);
+        const upstream = descriptions(definition);
+        for (const field of new Set([...local.keys(), ...upstream.keys()])) {
+          if (local.get(field) === upstream.get(field)) continue;
+          if (field === "description") toolDescriptions++;
+          else parameterDescriptions++;
+          console.log(`${label} ${field}\n  ICE: ${local.get(field) ?? "(absent)"}\n  T3:  ${upstream.get(field) ?? "(absent)"}`);
+        }
+      }
       if (!isDeepStrictEqual(definition, catalog[name])) {
         console.log(`${label}: advertised contract differs`);
         differences++;
@@ -78,11 +102,13 @@ if (flags.has("--write")) {
   await fs.writeFile(inputsPath, JSON.stringify(ordered, null, 2) + "\n");
 } else {
   if (!isDeepStrictEqual(ordered, JSON.parse(await fs.readFile(inputsPath, "utf8")))) {
-    throw new Error("Input decoder schemas differ.");
+    console.log("Input decoder schemas differ.");
+    if (!audit) process.exitCode = 1;
   }
-  if (differences) process.exitCode = 1;
+  if (differences && !audit) process.exitCode = 1;
 }
-for (const label of missing) console.log(`${label}: unavailable in Ice`);
+if (audit) console.log(`${differences} differing declarations, including ${toolDescriptions} tool and ${parameterDescriptions} parameter description differences.`);
+for (const label of missing) console.log(`${label}: unavailable in ICE Code`);
 const registered = Object.keys(results).length;
 console.log(`${registered + missing.length} upstream toolkit tools, ${registered} registered, ${missing.length} unavailable. HTTP proxy tool_call is counted separately.`);
 if (flags.has("--all") && missing.length) process.exitCode = 1;

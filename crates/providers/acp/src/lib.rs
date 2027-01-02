@@ -78,6 +78,8 @@ pub struct Acp {
     agent_name: Option<String>,
     capabilities: Capabilities,
     session_meta: Option<Value>,
+    prompt_instructions: Option<String>,
+    instructions_sent: Option<(InteractionMode, Option<PermissionMode>)>,
     auth_methods: Vec<AuthMethod>,
     auth_method_id: Option<String>,
     auth_attempted: bool,
@@ -164,6 +166,23 @@ struct PermissionOption {
 }
 
 impl Acp {
+    pub fn set_orchestration_instructions(&mut self, instructions: String) {
+        if !self.capabilities.mcp_capabilities.http
+            || !self
+                .servers
+                .iter()
+                .any(|s| s["name"] == "ice-code" && s["type"] == "http")
+        {
+            return;
+        }
+        if let (Some(extension), Some(meta)) = (&self.extension, &mut self.session_meta)
+            && extension.append_instructions(meta, &instructions)
+        {
+            return;
+        }
+        self.prompt_instructions = Some(history::guidance_block(&instructions));
+    }
+
     pub fn set_servers(&mut self, servers: &BTreeMap<String, Value>) {
         let variables = |v: &Value| {
             v.as_object()
@@ -210,6 +229,8 @@ impl Acp {
             cwd,
             capabilities: Capabilities::default(),
             session_meta: None,
+            prompt_instructions: None,
+            instructions_sent: None,
             servers: Vec::new(),
             auth_methods: Vec::new(),
             auth_method_id: config.auth_method_id.clone(),
@@ -808,6 +829,22 @@ impl Acp {
             rewritten
         };
         prompt.push(json!({"type":"text","text":text}));
+        let mode = (
+            request.options.interaction_mode,
+            request.options.permissions,
+        );
+        let guidance = self.prompt_instructions.as_ref().filter(|_| {
+            self.instructions_sent != Some(mode) && !text.trim_start().starts_with('/')
+        });
+        let sending_instructions = guidance.is_some();
+        if let Some(instructions) = guidance {
+            // Plain ACP has no system role. Keep the request first and slash commands intact.
+            prompt.push(json!({
+                "type":"text",
+                "annotations":{"audience":["assistant"]},
+                "text":instructions,
+            }));
+        }
         let mut attached_bytes = 0;
         for file in request.files {
             if let Some(extension) = &self.extension
@@ -846,6 +883,9 @@ impl Acp {
             "session/prompt",
             json!({"sessionId": turn.thread_id, "prompt": prompt}),
         )?;
+        if sending_instructions {
+            self.instructions_sent = Some(mode);
+        }
         self.activate(
             turn.clone(),
             Some(request_id),
@@ -1573,6 +1613,9 @@ impl Acp {
                     agents,
                     discover: true,
                 });
+            }
+            if active.updates.saw_compaction || status != TurnStatus::Completed {
+                self.instructions_sent = None;
             }
             if self.profile.settle_background_work && status == TurnStatus::Completed {
                 self.idle_updates = Some((active.turn.clone(), active.updates));

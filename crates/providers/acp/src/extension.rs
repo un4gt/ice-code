@@ -75,6 +75,11 @@ pub trait Extension: Send + Sync {
         None
     }
 
+    /// Return true if the agent accepts the guidance through its system channel.
+    fn append_instructions(&self, _meta: &mut Value, _instructions: &str) -> bool {
+        false
+    }
+
     fn auth_error(&self, error: RpcError, _auth_method_id: Option<&str>) -> io::Error {
         error.for_method("authenticate")
     }

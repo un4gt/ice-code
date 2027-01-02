@@ -1,6 +1,6 @@
 use std::{io, sync::Arc, time::Duration};
 
-use ice::provider::mcp_environment::McpEnvironment;
+use ice::provider::{ProviderDriver, mcp_environment::McpEnvironment};
 use tokio::{
     sync::{mpsc, watch},
     task::AbortHandle,
@@ -166,7 +166,7 @@ impl Orchestration {
                     codex.enable_ice_tools(
                         grant.url(),
                         grant.authorization(),
-                        crate::mcp::instructions(),
+                        crate::mcp::instructions(ProviderDriver::Codex),
                     );
                     codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
                     let id = codex.open_thread(request()).await?;
@@ -198,7 +198,7 @@ impl Orchestration {
             codex.enable_ice_tools(
                 grant.url(),
                 grant.authorization(),
-                crate::mcp::instructions(),
+                crate::mcp::instructions(ProviderDriver::Codex),
             );
             codex.set_project_servers(crate::mcp::configuration::codex_servers(&servers));
         }

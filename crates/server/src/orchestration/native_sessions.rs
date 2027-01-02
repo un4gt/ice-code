@@ -606,7 +606,20 @@ impl Orchestration {
             return Err(e);
         }
         match connection.provider().open_thread(request).await {
-            Ok(id) => Ok((connection, id)),
+            Ok(id) => {
+                if let Connected::OpenCode(provider) = &mut connection
+                    && servers.contains_key("ice-code")
+                    && let Err(error) = provider
+                        .set_orchestration_instructions(&crate::mcp::instructions(
+                            ProviderDriver::OpenCode,
+                        ))
+                        .await
+                {
+                    let _ = connection.close().await;
+                    return Err(error);
+                }
+                Ok((connection, id))
+            }
             Err(error) => {
                 let _ = connection.close().await;
                 Err(error)

@@ -181,7 +181,7 @@ impl Orchestration {
             provider.enable_ice_tools(
                 grant.url(),
                 grant.authorization(),
-                crate::mcp::instructions(),
+                crate::mcp::instructions(ice::provider::ProviderDriver::Codex),
             );
             let result = provider
                 .fork_thread(native, turn, cwd, &source.model.model)

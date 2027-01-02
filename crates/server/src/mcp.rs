@@ -44,9 +44,7 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const AUTH_SCHEME: &str = "Bearer ";
 const DEFERRED_HEADER: &str = "ice-tool-exposure";
 
-pub(super) fn instructions() -> &'static str {
-    tools::INSTRUCTIONS
-}
+pub(super) use tools::instructions;
 
 #[derive(Clone)]
 pub(super) struct Caller {

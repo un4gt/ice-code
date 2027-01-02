@@ -994,7 +994,7 @@
               "shared",
               "worktree"
             ],
-            "description": "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out."
+            "description": "'shared' (default): parent checkout only. 'worktree': new checkout from the parent commit or target project's HEAD. Uncommitted edits stay out."
           },
           {
             "type": "null"
@@ -1200,7 +1200,7 @@
                           "type": "integer",
                           "minimum": 0,
                           "maximum": 6,
-                          "description": "Weekday. 0 is Sunday, 6 is Saturday."
+                          "description": "0 is Sunday."
                         },
                         "description": "Default: every day."
                       },
@@ -1261,7 +1261,7 @@
                           },
                           "prefix": {
                             "type": "string",
-                            "description": "Text before the digest, such as 'sha256='. Empty for none."
+                            "description": "Text before the digest, e.g. 'sha256='. Empty for none."
                           },
                           "secret": {
                             "anyOf": [
@@ -1308,7 +1308,7 @@
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1440,
-                        "description": "Skip requests held offline over this many minutes. Omit to run all."
+                        "description": "Skip requests held offline longer than this. Omit to run all."
                       },
                       {
                         "type": "null"
@@ -1357,7 +1357,7 @@
                           }
                         },
                         "additionalProperties": true,
-                        "description": "Replay and coalesce key templates. Window in seconds, default 120."
+                        "description": "Key templates such as {{body.id}}. Window in seconds, default 120."
                       },
                       {
                         "type": "null"
@@ -1507,7 +1507,7 @@
                                 "type": "integer",
                                 "minimum": 0,
                                 "maximum": 6,
-                                "description": "Weekday. 0 is Sunday, 6 is Saturday."
+                                "description": "0 is Sunday."
                               },
                               "description": "Default: every day."
                             },
@@ -1568,7 +1568,7 @@
                                 },
                                 "prefix": {
                                   "type": "string",
-                                  "description": "Text before the digest, such as 'sha256='. Empty for none."
+                                  "description": "Text before the digest, e.g. 'sha256='. Empty for none."
                                 },
                                 "secret": {
                                   "anyOf": [
@@ -1615,7 +1615,7 @@
                               "type": "integer",
                               "minimum": 1,
                               "maximum": 1440,
-                              "description": "Skip requests held offline over this many minutes. Omit to run all."
+                              "description": "Skip requests held offline longer than this. Omit to run all."
                             },
                             {
                               "type": "null"
@@ -1664,7 +1664,7 @@
                                 }
                               },
                               "additionalProperties": true,
-                              "description": "Replay and coalesce key templates. Window in seconds, default 120."
+                              "description": "Key templates such as {{body.id}}. Window in seconds, default 120."
                             },
                             {
                               "type": "null"
@@ -1804,7 +1804,7 @@
         "anyOf": [
           {
             "type": "boolean",
-            "description": "Post here, else new thread per run. Unset: true in own project, else false; updates keep it."
+            "description": "Post here, else new thread per run. Unset: true in own project; updates keep it."
           },
           {
             "type": "null"
@@ -1815,7 +1815,7 @@
         "anyOf": [
           {
             "type": "boolean",
-            "description": "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread."
+            "description": "Runs share one thread, each in a fresh session."
           },
           {
             "type": "null"
@@ -3012,7 +3012,7 @@
                 "additionalProperties": true
               }
             ],
-            "description": "'worktree': new checkout from `baseRef`. Honor a requested base. Otherwise, independent work uses the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, use the local default branch. Required unpublished commits and dependent or stacked work use their local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied."
+            "description": "worktree: from baseRef. Honor a requested base; else independent work: remote/branch (e.g. origin/main), startFromOrigin true; no remote: local default. Stacked/unpublished: local base, startFromOrigin false. existing_worktree: bind worktreePath. root (default): project checkout, not yours. Uncommitted edits not copied."
           },
           {
             "type": "null"
@@ -3127,7 +3127,8 @@
                 }
               ]
             },
-            "maxItems": 8
+            "maxItems": 8,
+            "description": "Fresh t3_attachment_prepare_upload ids, not sent ones."
           },
           {
             "type": "null"
@@ -4603,7 +4604,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -4845,7 +4846,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -4945,7 +4946,7 @@
             },
             "minItems": 1,
             "maxItems": 25,
-            "description": "Logins, or org/team for a team."
+            "description": "Logins or org/team."
           },
           {
             "type": "null"
@@ -4974,7 +4975,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -5043,7 +5044,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -5173,7 +5174,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -5224,7 +5225,7 @@
         "anyOf": [
           {
             "type": "boolean",
-            "description": "Merge this PR and every open stack layer below it at once."
+            "description": "Include all open layers below this PR."
           },
           {
             "type": "null"
@@ -6070,7 +6071,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -6132,7 +6133,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 9007199254740991,
-            "description": "Default: the branch's PR."
+            "description": "Default: branch PR."
           },
           {
             "type": "null"
@@ -6169,7 +6170,7 @@
         "anyOf": [
           {
             "type": "string",
-            "description": "Absolute .html file path."
+            "description": "Absolute path to a local HTML file. Requires full access. Omit html."
           },
           {
             "type": "null"
@@ -6182,7 +6183,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512000,
-            "description": "Inline HTML."
+            "description": "Inline HTML. Omit path."
           },
           {
             "type": "null"
@@ -6227,7 +6228,7 @@
         "anyOf": [
           {
             "type": "string",
-            "description": "Absolute .html file path."
+            "description": "Absolute path to a local HTML file. Requires full access. Omit html."
           },
           {
             "type": "null"
@@ -6240,7 +6241,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512000,
-            "description": "Inline HTML."
+            "description": "Inline HTML. Omit path."
           },
           {
             "type": "null"

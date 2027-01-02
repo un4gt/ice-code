@@ -79,6 +79,7 @@ for line in sys.stdin:
         result = {"protocolVersion":1,"agentCapabilities":{"loadSession":True,"auth":{"logout":{}},"sessionCapabilities":{"resume":{}}}}
         if capability_meta:
             result["agentCapabilities"]["_meta"] = capability_meta
+            result["agentCapabilities"]["mcpCapabilities"] = {"http": True}
     elif call == "authenticate":
         assert not environment_login, "environment login must not start an authentication flow"
         assert params["methodId"] == method
@@ -90,6 +91,8 @@ for line in sys.stdin:
         if capability_meta.get("antigravity", {}).get("systemPrompt", {}).get("append") is True:
             guidance = params["_meta"]["antigravity"]["systemPrompt"]["append"]
             assert "ask_question" in guidance
+            if params["mcpServers"]:
+                assert guidance.count("tool_call") == 1
             assert params["_meta"] == {"antigravity": {"systemPrompt": {"append": guidance}}}
         else:
             assert "_meta" not in params
@@ -112,6 +115,13 @@ for line in sys.stdin:
     elif call == "session/prompt":
         assert "_meta" not in params
         assert "ask_question" not in json.dumps(params["prompt"])
+        if capability_meta:
+            prompt = params["prompt"]
+            if capability_meta["antigravity"]["systemPrompt"]["append"]:
+                assert len(prompt) == 1
+            else:
+                assert len(prompt) == 2 and "tool_call" in prompt[-1]["text"]
+                prompt.pop()
         text = params["prompt"][-1]["text"]
         if text == "ordinary":
             update("agent_message_chunk", content={"type":"text","text":"done"})

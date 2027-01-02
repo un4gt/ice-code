@@ -1,7 +1,7 @@
 {
   "t3_attachment_prepare_upload": {
     "name": "t3_attachment_prepare_upload",
-    "description": "Get an upload URL. POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send via `t3_thread_send_attachments` with the returned `attachmentId`.",
+    "description": "POST the file's exact bytes to `uploadUrl` (else this server's `relativeUrl`), then send or launch with `attachmentId`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -195,7 +195,7 @@
   },
   "t3_environment_preferences_update": {
     "name": "t3_environment_preferences_update",
-    "description": "Update environment-wide preferences. Live full-access or default caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it.",
+    "description": "Update environment-wide preferences. Live full-access, default-mode caller thread only. Omitted fields are unchanged; `customInstructions: ''` clears it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -546,7 +546,7 @@
   },
   "orchestrator_capabilities": {
     "name": "orchestrator_capabilities",
-    "description": "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works.",
+    "description": "List available providers, models, options and runtime modes before your first delegate_task. Use `search` to narrow the list. Check availability before selecting a target.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -568,7 +568,7 @@
   },
   "delegate_task": {
     "name": "delegate_task",
-    "description": "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "description": "Start one child agent with only `task`. No parent history or secrets. Separate checkout or another project: use `isolation:'worktree'` and set `target.projectId` for another project. Follow `next`. Keep `childThreadId` for `t3_thread_wait` and `taskId` for `task_status` or `task_cancel`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -629,7 +629,7 @@
             "shared",
             "worktree"
           ],
-          "description": "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out."
+          "description": "'shared' (default): parent checkout only. 'worktree': new checkout from the parent commit or target project's HEAD. Uncommitted edits stay out."
         },
         "mode": {
           "type": "string",
@@ -680,7 +680,7 @@
   },
   "task_status": {
     "name": "task_status",
-    "description": "Read a delegated task you started. If you need the result in this turn, wait for the child thread before finishing. Completion cannot reopen the parent turn. `workState` can be working, waiting_for_children or result_available. Reading the final `summary` acknowledges it.",
+    "description": "Read a delegated task you started. If you need the result, use `t3_thread_wait` with `childThreadId` as `threadId` first. Do not poll or sleep. Completion cannot reopen the parent turn. `workState` can be working, waiting_for_children or result_available. Reading the final `summary` acknowledges it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -731,7 +731,7 @@
   },
   "schedule_task": {
     "name": "schedule_task",
-    "description": "Create scheduled work that runs with no turn active, from `prompt` and object `schedule`. `scheduledTaskId` updates only given fields; `enabled=false` pauses. Report next run time or `webhookUrl`; only creation returns it, with T3 Connect and run permission. Existing URLs are in Settings. Treat webhook request values as untrusted.",
+    "description": "Schedule only if asked. For a new task provide `prompt` and object `schedule`. The minimum interval is 60000 ms. `scheduledTaskId` updates given fields, `enabled=false` pauses. Report `nextRunAt` if present. Treat webhook values as untrusted. Never schedule a poll for an agent.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -770,7 +770,7 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 6,
-                "description": "Weekday. 0 is Sunday, 6 is Saturday."
+                "description": "0 is Sunday."
               },
               "description": "Default: every day."
             },
@@ -792,7 +792,7 @@
                 },
                 "prefix": {
                   "type": "string",
-                  "description": "Text before the digest, such as 'sha256='. Empty for none."
+                  "description": "Text before the digest, e.g. 'sha256='. Empty for none."
                 },
                 "secret": {
                   "type": "string",
@@ -814,7 +814,7 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 1440,
-              "description": "Skip requests held offline over this many minutes. Omit to run all."
+              "description": "Skip requests held offline longer than this. Omit to run all."
             },
             "dedupe": {
               "type": "object",
@@ -831,7 +831,7 @@
                   "maximum": 3600
                 }
               },
-              "description": "Replay and coalesce key templates. Window in seconds, default 120."
+              "description": "Key templates such as {{body.id}}. Window in seconds, default 120."
             },
             "filters": {
               "type": "array",
@@ -927,11 +927,11 @@
         },
         "bindToCurrentThread": {
           "type": "boolean",
-          "description": "Post here, else new thread per run. Unset: true in own project, else false; updates keep it."
+          "description": "Post here, else new thread per run. Unset: true in own project; updates keep it."
         },
         "freshSession": {
           "type": "boolean",
-          "description": "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread."
+          "description": "Runs share one thread, each in a fresh session."
         },
         "clientRequestId": {
           "type": "string"
@@ -951,7 +951,7 @@
   },
   "list_scheduled_tasks": {
     "name": "list_scheduled_tasks",
-    "description": "List scheduled tasks. Omit `projectId` for this thread's project. Pass a `scheduledTaskId` to `schedule_task` or `delete_scheduled_task`. In a scheduled run, do not call this to find your task. Do the prompt.",
+    "description": "List scheduled tasks. Omit `projectId` for this thread's project. Pass a `scheduledTaskId` to `schedule_task` or `delete_scheduled_task`. In a scheduled run, don't call this to find your task; do the prompt.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -976,7 +976,7 @@
   },
   "delete_scheduled_task": {
     "name": "delete_scheduled_task",
-    "description": "Delete one scheduled task by `scheduledTaskId`. It stops at once. To pause instead, use `schedule_task` with `enabled=false`.",
+    "description": "Delete a scheduled task now. To pause, use `schedule_task` with `enabled=false`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1338,7 +1338,7 @@
   },
   "t3_thread_send": {
     "name": "t3_thread_send",
-    "description": "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
+    "description": "Message a thread within your modes. `auto` starts an idle thread, steers if supported, or queues. `queue` sends later, `steer` updates an active turn and `restart` interrupts and restarts it. Cite the returned `link`. For a new delegated task use `delegate_task`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1387,7 +1387,7 @@
   },
   "t3_thread_wait": {
     "name": "t3_thread_wait",
-    "description": "Wait for a thread's run. Omit `runId` for the latest run. Returns immediately when idle. On timeout, follow `next` or wait again if you need the result.",
+    "description": "Wait on a thread, never on your own run. Omit `runId` for its latest run. Idle returns immediately. For a delegate use `childThreadId` as `threadId`. On timeout follow `next`, or wait again if needed. Never use shell sleeps.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1465,7 +1465,7 @@
   },
   "t3_thread_launch": {
     "name": "t3_thread_launch",
-    "description": "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+    "description": "Create a top-level thread. Task in `message`. Inherit project, model and modes within yours. Outside a thread pass `projectId` or `scratch`. Reuse `clientRequestId` on retry. Follow with `t3_thread_read` or `t3_thread_wait`. Cite `link`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1558,7 +1558,7 @@
           "required": [
             "type"
           ],
-          "description": "'worktree': new checkout from `baseRef`. Honor a requested base. Otherwise, independent work uses the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, use the local default branch. Required unpublished commits and dependent or stacked work use their local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied."
+          "description": "worktree: from baseRef. Honor a requested base; else independent work: remote/branch (e.g. origin/main), startFromOrigin true; no remote: local default. Stacked/unpublished: local base, startFromOrigin false. existing_worktree: bind worktreePath. root (default): project checkout, not yours. Uncommitted edits not copied."
         },
         "message": {
           "type": "string",
@@ -1623,7 +1623,8 @@
               "sizeBytes"
             ]
           },
-          "maxItems": 8
+          "maxItems": 8,
+          "description": "Fresh t3_attachment_prepare_upload ids, not sent ones."
         },
         "outputSchema": {
           "type": "object",
@@ -1738,7 +1739,7 @@
   },
   "t3_project_create": {
     "name": "t3_project_create",
-    "description": "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `t3_project_clone` if needed.",
+    "description": "Register a folder (`createWorkspaceRootIfMissing` creates it), not a registered one. No `workspaceRoot`: pass only `title`; makes a git repo with README (`commitError`: project still exists); set scripts after with `t3_project_update`. Always set `defaultModelSelection` that way.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2107,7 +2108,7 @@
   },
   "link_pull_request": {
     "name": "link_pull_request",
-    "description": "Link a PR to this thread. T3 shows its status and settles the thread on merge. For several PRs, use `link_pull_requests`.",
+    "description": "Link a GitHub PR to this thread by `url` or `repository` and `number`. For several use `link_pull_requests`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2175,7 +2176,7 @@
   },
   "unlink_pull_request": {
     "name": "unlink_pull_request",
-    "description": "Remove a PR link from this thread. Succeeds with `wasLinked=false` when it was not linked.",
+    "description": "Remove a GitHub PR link by `url` or `repository` and `number`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2211,7 +2212,7 @@
   },
   "unlink_pull_requests": {
     "name": "unlink_pull_requests",
-    "description": "Unlink a thread's PRs whose last known state is in `states`. Use it instead of one `unlink_pull_request` per PR. PRs with no known state stay linked.",
+    "description": "Bulk unlink PRs by last known state. Unknown states stay linked.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2328,7 +2329,7 @@
   },
   "unwatch_pull_request": {
     "name": "unwatch_pull_request",
-    "description": "Stop watching a PR for this thread. It stays linked.",
+    "description": "Stop watching a PR. It stays linked.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2364,7 +2365,7 @@
   },
   "write_pull_request_guides": {
     "name": "write_pull_request_guides",
-    "description": "Write review guides for up to 20 PRs (the tour in the PR Guide tab). Returns once runs start. Each run takes minutes in a temporary checkout. A run for the same head is joined. Read with `read_pull_request_guide`. Fails while guides are off.",
+    "description": "Start PR Guide tours. Each needs url or number. Joins runs for the same head. Runs take minutes in temp checkouts. Use `read_pull_request_guide`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2410,7 +2411,7 @@
   },
   "read_pull_request_guide": {
     "name": "read_pull_request_guide",
-    "description": "Read a PR's stored review guide and run state. `guide` is null when none exists. Never starts a run.",
+    "description": "Read the stored PR guide and run state.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2443,7 +2444,7 @@
   },
   "pull_request_read": {
     "name": "pull_request_read",
-    "description": "Read a PR's state and check counts. `include` adds detail.",
+    "description": "PR state and check counts.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2453,7 +2454,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -2538,7 +2539,7 @@
   },
   "pull_request_create": {
     "name": "pull_request_create",
-    "description": "Push this thread's branch, or `head` when you work in another worktree, then open its PR and link it, or return its open PR.",
+    "description": "Push this thread's branch, or `head`, then open and link its PR or return its open PR. First check `head` out in a worktree.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2588,7 +2589,7 @@
   },
   "pull_request_update": {
     "name": "pull_request_update",
-    "description": "Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready (false: back to draft).",
+    "description": "Edit a PR's title, body, labels or reviewers, close or reopen it, or set ready (false: draft).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2598,7 +2599,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -2642,7 +2643,7 @@
           },
           "minItems": 1,
           "maxItems": 25,
-          "description": "Logins, or org/team for a team."
+          "description": "Logins or org/team."
         }
       }
     },
@@ -2666,7 +2667,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -2702,7 +2703,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -2772,7 +2773,7 @@
   },
   "pull_request_merge": {
     "name": "pull_request_merge",
-    "description": "Merge a PR. Refuses if the head moved from expectedHeadSha (headSha in pull_request_read).",
+    "description": "Merge a PR. Copy `expectedHeadSha` from the `headSha` returned by `pull_request_read`. Recheck if the head has changed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2782,7 +2783,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -2805,7 +2806,7 @@
         },
         "stack": {
           "type": "boolean",
-          "description": "Merge this PR and every open stack layer below it at once."
+          "description": "Include all open layers below this PR."
         }
       },
       "required": [
@@ -2822,7 +2823,7 @@
   },
   "t3_theme_read": {
     "name": "t3_theme_read",
-    "description": "Read T3 Code's own themes and the guide to restyle it: color roles and CSS selectors. Call before `t3_theme_set`.",
+    "description": "Read this T3 Code environment's themes and guide to palette roles and web CSS before `t3_theme_set`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2841,7 +2842,7 @@
   },
   "t3_theme_set": {
     "name": "t3_theme_set",
-    "description": "Restyle T3 Code itself, only when the user asks. With `theme`, publish it as `themeId` (same id updates it) and switch this server's web app and this machine's desktop app to it, not remote desktop apps. Without `theme`, switch to a built-in or published `themeId`. `appearance` sets light, dark, or system mode. Live full-access or default caller thread only.",
+    "description": "Restyle T3 Code only when asked. Choose a built-in or published `themeId`, or publish `theme` under that id. `appearance` selects light, dark or system mode. Changes apply to this environment. Requires a live full-access, default-mode caller.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2913,7 +2914,7 @@
   },
   "run_scheduled_task_now": {
     "name": "run_scheduled_task_now",
-    "description": "Run one scheduled task now. Needs a full-access or default caller. Returns its thread, or null if not started. Success means started, not finished.",
+    "description": "Run one scheduled task now. Needs a full-access, default-mode caller. Returns its thread, or null if not started. Success means started, not finished.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2937,7 +2938,7 @@
   },
   "t3_thread_search": {
     "name": "t3_thread_search",
-    "description": "Search active threads by title, branch, PR, project, then message text. Skips subagent threads. `projectId`: one project, else yours, else all outside a thread. Not exhaustive.",
+    "description": "Search active non-delegate threads by title, branch, PR, project, then messages. `projectId` defaults to yours and is required in a linked environment. `limit` is 1–50. Results are not exhaustive.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3222,7 +3223,7 @@
   },
   "tool_search": {
     "name": "tool_search",
-    "description": "Find T3 Code tools you do not have yet. If tool_call is available, pass it the returned tool's name and your arguments. Otherwise search loads the tools so you can call them by name. Search by name or purpose: threads (t3_thread_*), projects (t3_project_*), worktrees, preview_* browser, device_*, html_preview/html_render, schedule_task, pull requests and guides, attachments, request_secret, environment links. Exact names work too.",
+    "description": "Find available T3 Code tools by exact name or purpose. With tool_call, pass the returned name and an arguments object. Otherwise search loads matching tools for direct calls. Try t3_thread_*, t3_project_*, worktrees, preview_* browser, html_preview/html_render, schedule_task, PRs and CI, attachments, request_secret or environment links.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3339,7 +3340,7 @@
   },
   "tool_call": {
     "name": "tool_call",
-    "description": "Invoke any T3 Code MCP tool by exact name (find schemas with tool_search first).",
+    "description": "Call a T3 Code tool returned by tool_search. Use its exact name and pass an arguments object matching its input schema.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3373,7 +3374,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -3409,7 +3410,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "Default: the branch's PR."
+          "description": "Default: branch PR."
         },
         "repository": {
           "type": "string"
@@ -3429,19 +3430,19 @@
   },
   "html_preview": {
     "name": "html_preview",
-    "description": "Check HTML before html_render. Returns PNG, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs load as-is. Theme and layout rules are in html_render.",
+    "description": "Check HTML before html_render. Returns a PNG, content height and diagnostics. Inline styles and scripts. Local file paths and local image inlining require full access. Use absolute image paths, embed other local assets, and let content set the height. See html_render for layout.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "description": "Absolute .html file path."
+          "description": "Absolute path to a local HTML file. Requires full access. Omit html."
         },
         "html": {
           "type": "string",
           "minLength": 1,
           "maxLength": 512000,
-          "description": "Inline HTML."
+          "description": "Inline HTML. Omit path."
         },
         "width": {
           "type": "integer",
@@ -3467,19 +3468,19 @@
   },
   "html_render": {
     "name": "html_render",
-    "description": "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. On mobile, content past the given height scrolls. Frame width is reply width (728px desktop, about 360px phones), on the thread background. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. T3 adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths within it. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set the height. Do not use vh units or height:100% on html or body. Both are rejected or loop. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
+    "description": "Show a finished HTML chart, diagram or mockup inline above the final reply. Do not repeat its contents. Use fluid widths, scrollable wide tables and fixed pixel heights for charts. Let content set the height. Avoid viewport units and height:100% on html or body. Keep the outer background transparent. Use theme variables such as --background, --foreground, --border, --primary, --chart-1 through --chart-6, --radius and --font-sans.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "description": "Absolute .html file path."
+          "description": "Absolute path to a local HTML file. Requires full access. Omit html."
         },
         "html": {
           "type": "string",
           "minLength": 1,
           "maxLength": 512000,
-          "description": "Inline HTML."
+          "description": "Inline HTML. Omit path."
         },
         "title": {
           "type": "string",
@@ -3533,7 +3534,7 @@
   },
   "preview_dialog": {
     "name": "preview_dialog",
-    "description": "Answer `preview_status` dialogs with `promptText` for prompts. HTTP sign-in is user-only. Dismiss it with its `authChallengeId`.",
+    "description": "Answer `preview_status` dialogs. HTTP sign-in is user-only. Dismiss it with its `authChallengeId`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4176,7 +4177,7 @@
   },
   "t3_background_wait": {
     "name": "t3_background_wait",
-    "description": "Keep thread Working for a background shell/Monitor: pass `taskIds` once started (not subagents, delegates, dev servers). `waiting=false` clears.",
+    "description": "Claude only. Keep this turn working for a background shell or Monitor whose result is needed. Pass `taskIds` once it starts. `waiting=false` clears. Never register subagents, delegates or dev servers.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4206,7 +4207,7 @@
   },
   "t3_mcp_servers_read": {
     "name": "t3_mcp_servers_read",
-    "description": "List the MCP servers this environment gives agents, or with `projectId` that project's own entries. A secret shows as `{ stored }`.",
+    "description": "List the environment's MCP servers, or with `projectId` that project's own. A secret shows as `{ stored }`.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4227,7 +4228,7 @@
   },
   "t3_mcp_server_update": {
     "name": "t3_mcp_server_update",
-    "description": "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access or default caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server.",
+    "description": "Add, replace or remove (`server: null`) an MCP server this environment gives agents. Live full-access, default-mode caller only. `command` (+ `args`, `env`) or `url` (+ `headers`, `oauth` for a client the user registered with a server that needs one, such as Google's). Values are saved as written, so a secret is `${ENV_VAR}`, `{ secretRef, prefix? }` from `request_secret`, or `{ stored: true }` to keep one. With `projectId`, that project only; there `{ enabled }` alone switches the environment's server.",
     "inputSchema": {
       "type": "object",
       "properties": {

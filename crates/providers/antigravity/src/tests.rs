@@ -308,6 +308,11 @@ async fn gateway_is_used_only_for_prompts_in_new_and_resumed_sessions() -> io::R
         let meta = json!({"antigravity": {"systemPrompt": {"append": append}, "turnUsage": true}});
         fs::write(&capabilities, meta.to_string())?;
         let mut agent = acp::Acp::connect(&launch.config(), root, root, "gateway").await?;
+        agent.set_servers(&std::collections::BTreeMap::from([(
+            "ice-code".into(),
+            json!({"url":"http://127.0.0.1/mcp"}),
+        )]));
+        agent.set_orchestration_instructions("Use tool_call.".into());
         let request = if id.is_empty() {
             ThreadRequest::New {
                 cwd: root,

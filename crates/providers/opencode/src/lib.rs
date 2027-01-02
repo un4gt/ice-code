@@ -89,6 +89,7 @@ impl Config {
 pub struct OpenCode {
     context: ice_provider::ContextState,
     managed_servers: Vec<String>,
+    instructions_installed: bool,
     instance: Option<Arc<Instance>>,
     cwd: PathBuf,
     session: Option<SessionLease>,
@@ -156,6 +157,19 @@ impl OpenCode {
             None => Ok(()),
         };
         self.active = None;
+        if self.instructions_installed
+            && let Some(session) = &self.session
+        {
+            let request = instance
+                .api
+                .request(Method::DELETE, &instruction_path(&session.id));
+            if let Err(error) = Api::empty(request).await
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(kind = ?error.kind(), "could not remove OpenCode session instructions");
+            }
+            self.instructions_installed = false;
+        }
         for name in self.managed_servers.drain(..) {
             let request = instance
                 .api
@@ -177,6 +191,7 @@ impl OpenCode {
             context: Default::default(),
             instance: Some(instance),
             managed_servers: Vec::new(),
+            instructions_installed: false,
             cwd,
             session: None,
             active: None,
@@ -195,6 +210,27 @@ impl OpenCode {
             rules.push(json!({"action":format!("{name}_*"),"resource":"*","effect":if !plan && mode==Some(PermissionMode::FullAccess){"allow"}else{"ask"}}));
         }
         rules
+    }
+
+    pub async fn set_orchestration_instructions(&mut self, instructions: &str) -> io::Result<()> {
+        let instance = self.instance()?;
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| invalid("No open OpenCode session"))?;
+        let request = instance
+            .api
+            .request(Method::PUT, &instruction_path(&session.id))
+            .json(&json!({"value": instructions}));
+        match Api::empty(request).await {
+            Ok(()) => self.instructions_installed = true,
+            // Older v2 releases can still receive the MCP server's initialization instructions.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!("OpenCode session instructions unavailable");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     pub async fn register_servers(
@@ -350,6 +386,17 @@ impl OpenCode {
         .await?;
         Ok(Some(model))
     }
+}
+
+fn instruction_path(session: &str) -> [&str; 6] {
+    [
+        "experimental",
+        "session",
+        session,
+        "instructions",
+        "entries",
+        "ice-code",
+    ]
 }
 
 impl Provider for OpenCode {

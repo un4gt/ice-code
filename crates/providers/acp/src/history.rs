@@ -5,6 +5,54 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, path::PathBuf};
 
+const GUIDANCE_START: &str = "\n\n<ice-code-instructions>\n";
+const GUIDANCE_END: &str = "\n</ice-code-instructions>";
+
+fn guidance_marker(instructions: &str) -> String {
+    let digest = blake3::hash(instructions.as_bytes()).to_hex();
+    format!("[ICE Code {}]", &digest[..16])
+}
+
+pub(super) fn guidance_block(instructions: &str) -> String {
+    let marker = guidance_marker(instructions);
+    format!("{GUIDANCE_START}{instructions}\n{marker}{GUIDANCE_END}")
+}
+
+// Reassemble split text blocks first. Keep quoted or edited examples in the user's history.
+fn remove_guidance(prompt: &mut String) {
+    let Some((before, rest)) = prompt.rsplit_once(GUIDANCE_START) else {
+        return;
+    };
+    let Some((block, after)) = rest.split_once(GUIDANCE_END) else {
+        return;
+    };
+    if !after.trim_end_matches("[attachment]").is_empty() {
+        return;
+    }
+    if let Some((instructions, marker)) = block.rsplit_once('\n')
+        && marker == guidance_marker(instructions)
+    {
+        *prompt = format!("{before}{after}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_keeps_user_edits_and_attachments_around_guidance() {
+    let block = guidance_block("Use tool_search.");
+    for original in [
+        format!("Review this{block}\nWhat does this mean?"),
+        format!("Review this{}", block.replace("tool_search", "example")),
+    ] {
+        let mut prompt = original.clone();
+        remove_guidance(&mut prompt);
+        assert_eq!(prompt, original);
+    }
+    let mut prompt = format!("See this{block}[attachment]");
+    remove_guidance(&mut prompt);
+    assert_eq!(prompt, "See this[attachment]");
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -133,7 +181,10 @@ impl Acp {
             history: Some(Replay::default()),
         };
         self.setup("session/load", &mut session).await?;
-        let turns = session.history.take().map(|r| r.turns).unwrap_or_default();
+        let mut turns = session.history.take().map(|r| r.turns).unwrap_or_default();
+        for turn in &mut turns {
+            remove_guidance(&mut turn.prompt);
+        }
         let model = session.options.current_model().map(str::to_owned);
         self.session = Some(session);
         Ok((model, turns))

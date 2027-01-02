@@ -63,6 +63,11 @@ impl NativeProviders {
         instance_id: &str,
         servers: &BTreeMap<String, serde_json::Value>,
     ) -> io::Result<Connected> {
+        let instructions = || {
+            servers
+                .contains_key("ice-code")
+                .then(|| crate::mcp::instructions(config.driver))
+        };
         match config.driver {
             ProviderDriver::Claude => Claude::connect(
                 &claude_config(config, userdata)?,
@@ -73,9 +78,7 @@ impl NativeProviders {
             .await
             .map(|mut provider| {
                 provider.mcp_servers = crate::mcp::configuration::sdk_servers(servers);
-                if servers.contains_key("ice-code") {
-                    provider.orchestration_instructions = Some(crate::mcp::instructions().into());
-                }
+                provider.orchestration_instructions = instructions();
                 Connected::Claude(provider)
             }),
             ProviderDriver::OpenCode => self
@@ -93,34 +96,31 @@ impl NativeProviders {
             ProviderDriver::Pi => {
                 let mut config = pi_config(config)?;
                 config.mcp_servers = servers.clone();
-                if servers.contains_key("ice-code") {
-                    config.orchestration_instructions = Some(crate::mcp::instructions().into());
-                }
+                config.orchestration_instructions = instructions();
                 Pi::connect(&config, cwd, userdata, instance_id)
                     .await
                     .map(Connected::Pi)
             }
-            ProviderDriver::Antigravity => {
-                let launch = super::antigravity::Launch::prepare(
-                    &antigravity_config(config)?,
-                    userdata,
-                    instance_id,
-                    &mut Default::default(),
-                )
-                .await?;
-                Acp::connect(&launch.config(), cwd, userdata, instance_id)
-                    .await
-                    .map(|mut provider| {
-                        provider.set_servers(servers);
-                        Connected::Acp(Box::new(provider))
-                    })
+            ProviderDriver::Antigravity | ProviderDriver::Acp => {
+                let acp_config = if config.driver == ProviderDriver::Antigravity {
+                    super::antigravity::Launch::prepare(
+                        &antigravity_config(config)?,
+                        userdata,
+                        instance_id,
+                        &mut Default::default(),
+                    )
+                    .await?
+                    .config()
+                } else {
+                    decode(config)?
+                };
+                let mut provider = Acp::connect(&acp_config, cwd, userdata, instance_id).await?;
+                provider.set_servers(servers);
+                if let Some(instructions) = instructions() {
+                    provider.set_orchestration_instructions(instructions);
+                }
+                Ok(Connected::Acp(Box::new(provider)))
             }
-            ProviderDriver::Acp => Acp::connect(&decode(config)?, cwd, userdata, instance_id)
-                .await
-                .map(|mut provider| {
-                    provider.set_servers(servers);
-                    Connected::Acp(Box::new(provider))
-                }),
             ProviderDriver::Codex => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Use the Codex session adapter for Codex",

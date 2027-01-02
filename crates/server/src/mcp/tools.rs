@@ -1,6 +1,7 @@
 use std::{io, sync::Arc};
 
 use ice::orchestration::{InteractionMode, PermissionMode, Thread, TurnOptions, Workspace};
+use ice::provider::ProviderDriver;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -14,22 +15,52 @@ use crate::orchestration::Orchestration;
 pub(super) const INSTRUCTIONS: &str = "\
 ## ICE Code orchestration
 
-Ordinary coding tasks need no ICE Code tools.
+You are working inside ICE Code. Ordinary coding tasks need no ICE Code tools. For questions about the running app, start with `ice_environment_read`. Use absolute Markdown paths for local files, e.g. [main.rs:42](/project/src/main.rs:42), and image syntax for pictures. Use only tools available in this session.
 
-- Use `delegate_task` for subagents when delegating to another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), background work, or when asked for `delegate_task` by name. Call `orchestrator_capabilities` once per thread before the first `delegate_task`, and again only after an error or a user-named provider change. Settings go in `target.options`. If a provider or model is unavailable, say so; never switch unasked or fall back to CLIs. Never make a child's checkout in the shell or in `task`.
-- Every new delegate review or re-check is a new `delegate_task`, never an `ice_thread_send`. Follow a running delegate's `next`; do not poll `task_status` in a loop. Stop a delegate run you replace or no longer need with `task_cancel`, never `ice_thread_interrupt` on a `childThreadId`.
+- Use `delegate_task` for another provider or model, explicit settings, a separate checkout (`isolation:\"worktree\"`), background agents, work beyond native agent limits, or when asked by name. Launch independent delegates together, before foreground agents. Call `orchestrator_capabilities` once per thread before the first `delegate_task`, and again only after an error or a user-named provider change. Settings go in `target.options`. If a provider or model is unavailable, say so. Never switch unasked or fall back to CLIs. Never make a child's checkout in the shell or in `task`.
+- Use a new `delegate_task` for independent reviews or re-checks. Give reviewers the brief, prior findings and access to the changes. Continue with the same ICE reviewer via `ice_thread_send`; use native follow-up for native agents. Stop a delegate run you replace or no longer need with `task_cancel`, never `ice_thread_interrupt` on a `childThreadId`.
+- Follow the delegate's `next`. If you need its result, wait with `ice_thread_wait` on `childThreadId`, then read `task_status` with `taskId`. Never poll agents with repeated status checks, shell sleeps (`sleep`, `Start-Sleep`), watchers, Monitor or ScheduleWakeup.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.
 
 - `ice_thread_launch` and `create_threads` make new top-level threads only when the user asks for a new thread; \"subagent\", \"delegate\", and \"parallel\" never mean one. Given a thread id, call `ice_thread_read` before answering about it. Asked to settle or organize a thread, call `ice_thread_organize`.
+- For a new top-level thread in a worktree set `workspaceStrategy`. To move this thread into a new worktree use `ice_worktree_handoff` with a continuation prompt. To look back past compaction, use `ice_thread_read` on this thread.
 - Another machine: `ice_environment_links` lists linked environments. Pass its `environmentId` and that machine's `threadId` to ICE Code tools. Continuing this thread there uses `ice_thread_handoff`, not a delegate. Unlinked machine: call `ice_environment_link` with a `hint` from the user's words.
 - In your reply, mention a thread by the `link` returned by a tool verbatim, never a plain title or bare id. Reuse `clientRequestId` when retrying a mutation.
 - A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret` instead of asking in chat. Asked only to schedule: call `schedule_task` without running its prompt. Adding or changing an MCP server for ICE Code's agents: call `ice_mcp_server_update`.
-- ICE Code tools may load late via `tool_search`. Try the name once before calling it absent.
+- If `tool_search` is available, try the exact tool name once before calling it absent.
+
+- When available use pull_request tools for PRs and CI tools for checks. Link PRs you create or take over unless asked otherwise. Check the current head before merging. To monitor a PR use `watch_pull_request` when available and end the turn. Never poll with shell commands. A wake alone does not authorize a merge.
 
 ### Visuals and preview
 
 - For data trends, comparisons, or visuals the user asks to see inline, pass HTML to `html_preview` then `html_render`. Never start a server for it.
-- Never use `preview_*` unasked to verify your own edits; use them when the current request asks for browser work or names a page or tab.";
+- Never use `preview_*` unasked to verify your own edits. When asked for browser work, start with `preview_status`, then `preview_open` if needed. Prefer snapshot locators. Close tabs you opened for a check unless the user wants them or is using them.";
+
+pub(crate) fn instructions(driver: ProviderDriver) -> String {
+    let provider = match driver {
+        ProviderDriver::Codex => {
+            "For ordinary same-checkout agents, use native spawn_agent and its native wait tool when available. Never pass native agent IDs to ICE Code tools. When asked to restyle ICE Code itself, use ice_theme_read then ice_theme_set. For project styles edit the project files."
+        }
+        ProviderDriver::Claude => {
+            "For ordinary foreground agents use the native Claude Agent tool. For a background shell or Monitor whose result you need, call ice_background_wait({taskIds:[...]}) once when it starts. Never register agents, delegates or dev servers this way."
+        }
+        ProviderDriver::Pi => {
+            "Use delegate_task for all delegation. Pi names ICE Code tools mcp__ice-code__<name>. If necessary, use Pi's tool_search to load a tool, then call its registered name directly."
+        }
+        ProviderDriver::OpenCode => {
+            "Use delegate_task for all delegation. Native OpenCode subagents are disabled in this session. Use the registered ICE Code MCP tools with their server prefix."
+        }
+        ProviderDriver::Acp => "Use delegate_task for all delegation.",
+        ProviderDriver::Antigravity => {
+            "For native agents use their own completion notifications. Never pass native agent IDs to ICE Code tools."
+        }
+    };
+    let mut instructions = format!("{INSTRUCTIONS}\n\n{provider}");
+    if matches!(driver, ProviderDriver::Acp | ProviderDriver::Antigravity) {
+        instructions.push_str(" Call orchestrator_capabilities, delegate_task and task_status directly. For other ICE Code tools, use tool_search with the exact name, then tool_call({name, arguments}) with the returned name and an arguments object.");
+    }
+    instructions
+}
 
 pub(super) use ice_code_mcp::{Error, Result};
 pub(super) use ice_server_mcp::text;
@@ -41,6 +72,21 @@ pub(super) struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn caller_info(&self) -> io::Result<(bool, Option<ProviderDriver>)> {
+        self.service.read(|workspace| {
+            let Some(thread) = self.optional_caller(workspace)? else {
+                return Ok((false, None));
+            };
+            let driver = self
+                .service
+                .catalog
+                .borrow()
+                .get(&thread.model.instance_id)
+                .map(|entry| entry.driver);
+            Ok((thread.metadata.delegated_task.is_some(), driver))
+        })?
+    }
+
     pub(super) fn authorize_caller(&self, workspace: &Workspace) -> io::Result<()> {
         if self.caller.is_peer() {
             return Ok(());
@@ -227,23 +273,15 @@ pub(super) async fn available(
         caller,
         origin: "",
     };
-    let child = if caller.is_peer() {
-        false
-    } else {
-        let Ok(Ok(child)) = service.read(|workspace| {
-            context
-                .active_caller(workspace)
-                .map(|t| t.metadata.delegated_task.is_some())
-        }) else {
-            return Vec::new();
-        };
-        child
+    let Ok((child, driver)) = context.caller_info() else {
+        return Vec::new();
     };
     let forge = forge::project(&context, None, None)
         .await
         .is_ok_and(|scope| !scope.repos.is_empty());
     ice_code_mcp::tools()
         .filter(|tool| tool.name != "t3_workflow")
+        .filter(|tool| tool.name != "t3_background_wait" || driver == Some(ProviderDriver::Claude))
         .filter(|tool| {
             !caller.is_peer()
                 || !matches!(
@@ -361,15 +399,7 @@ pub(super) async fn call(
         caller,
         origin,
     };
-    let child = if caller.is_peer() {
-        false
-    } else {
-        service.read(|workspace| {
-            context
-                .active_caller(workspace)
-                .map(|t| t.metadata.delegated_task.is_some())
-        })??
-    };
+    let (child, driver) = context.caller_info()?;
     if child && hidden_from_child(name) {
         return Err(Error::denied(
             "Watch pull requests from a top-level thread.",
@@ -377,6 +407,11 @@ pub(super) async fn call(
     }
     let local = ice_code_mcp::ice_name(name);
     let name = local.as_ref();
+    if name == "ice_background_wait" && driver != Some(ProviderDriver::Claude) {
+        return Err(Error::invalid(
+            "ice_background_wait requires a live Claude Code turn. For delegated agents use ice_thread_wait with the childThreadId.",
+        ));
+    }
     if name == "ice_workflow" {
         return Err(Error::denied(
             "Workflows require an authenticated client outside a thread",

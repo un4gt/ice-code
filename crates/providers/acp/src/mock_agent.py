@@ -113,6 +113,15 @@ def permission_reply(request_id, option=None):
 def prompt(request, params):
     assert session_open and params["sessionId"] == SESSION, params
     text = params["prompt"][0]["text"]
+    if SCENARIO in ("guidance", "no-http"):
+        expected = SCENARIO == "guidance" and text in ("first", "after compact")
+        assert len(params["prompt"]) == (2 if expected else 1), params
+        if expected:
+            block = params["prompt"][1]
+            assert block["annotations"]["audience"] == ["assistant"]
+            assert "tool_call" in block["text"] and "private-token" not in block["text"]
+        reply(request, stopReason="end_turn")
+        return
     if SCENARIO == "daemon":
         update("tool_call", **TOOL)
         update("tool_call", toolCallId="watch", kind="execute", status="in_progress",
@@ -236,6 +245,8 @@ assert first["params"]["protocolVersion"] == 1
 assert first["params"]["clientCapabilities"] == {}
 assert first["params"]["clientInfo"]["name"] == "ice_code"
 capabilities = {"sessionCapabilities": {"close": {}}}
+if SCENARIO == "guidance":
+    capabilities["mcpCapabilities"] = {"http": True}
 if SCENARIO == "resume":
     capabilities["sessionCapabilities"]["list"] = {}
 if SCENARIO not in ("no-load", "resume-only", "resume-no-options"):
@@ -264,7 +275,10 @@ while (message := read()) is not None:
     elif method in ("session/new", "session/load", "session/resume"):
         assert not session_open
         assert os.path.isabs(params["cwd"]) and os.path.samefile(params["cwd"], CWD), params
-        assert params["mcpServers"] == [], params
+        if SCENARIO == "guidance":
+            assert [s["name"] for s in params["mcpServers"]] == ["ice-code"]
+        else:
+            assert params["mcpServers"] == [], params
         if SCENARIO == "auth" and not authenticated:
             error(message, -32000)
             continue
@@ -295,6 +309,10 @@ while (message := read()) is not None:
                 assert SCENARIO == "resume", method
                 update("agent_message_chunk", session="unrelated", content={"type":"text","text":"unrelated"})
                 chunk("old user input", "user_message_chunk")
+                if "ICE_ACP_MOCK_GUIDANCE" in os.environ:
+                    guidance = os.environ["ICE_ACP_MOCK_GUIDANCE"]
+                    chunk(guidance[:15], "user_message_chunk")
+                    chunk(guidance[15:], "user_message_chunk")
                 chunk("old assistant output")
                 update("tool_call", **TOOL)
                 update("config_option_update", configOptions=configs())

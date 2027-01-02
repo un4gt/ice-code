@@ -3726,6 +3726,7 @@ dependencies = [
 name = "ice-provider-acp"
 version = "0.8.6"
 dependencies = [
+ "blake3",
  "futures-util",
  "ice",
  "ice-provider",

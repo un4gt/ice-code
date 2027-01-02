@@ -364,8 +364,18 @@ test("keeps the same Claude query through four background reviews and the parent
   const host = connect();
   await boot(host, false);
   const session = randomUUID();
-  const turn = start(host, session, "parallel review");
+  const turn = start(host, session, "parallel review", {
+    mcp_servers: { "ice-code": { type: "http", url: "http://127.0.0.1:1/mcp" } },
+    system_instructions: "Existing orchestration instructions",
+    output_instructions: "Existing output instructions",
+  });
   const events = await finish(host, turn, "completed");
+  const prompt = await jsonFile(cwd, "fixture-append.json");
+  assert.match(prompt, /Existing orchestration instructions/);
+  assert.match(prompt, /run_in_background:false/);
+  assert.match(prompt, /Never run sleep/);
+  assert.match(prompt, /delegate_task/);
+  assert.match(prompt, /Existing output instructions/);
   const messages = events.map(event => event.message).filter(Boolean);
   assert.deepEqual(messages.filter(m => m.type === "result").map(m => m.result),
     ["waiting for four reviews", "two reports received", "combined review"]);

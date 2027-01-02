@@ -82,6 +82,28 @@ macro_rules! call {
 mod local_services;
 
 #[actix_web::test]
+async fn orchestration_guidance_distinguishes_native_agents_and_tool_exposure() {
+    use ice::provider::ProviderDriver::{Acp, Antigravity, Claude, Codex, OpenCode, Pi};
+
+    for driver in [Codex, Claude, Pi, OpenCode, Antigravity, Acp] {
+        let prompt = instructions(driver);
+        assert!(prompt.contains("ice_thread_wait") && prompt.contains("task_status"));
+        assert_eq!(prompt.contains("ice_background_wait"), driver == Claude);
+        assert_eq!(prompt.contains("spawn_agent"), driver == Codex);
+        assert_eq!(prompt.contains("mcp__ice-code__"), driver == Pi);
+        assert_eq!(
+            prompt.contains("tool_call("),
+            matches!(driver, Acp | Antigravity)
+        );
+        assert_eq!(
+            prompt.contains("for all delegation"),
+            matches!(driver, Pi | OpenCode | Acp)
+        );
+        assert!(prompt.split("\n\n").all(|section| section.len() <= 3600));
+    }
+}
+
+#[actix_web::test]
 async fn thread_list_pages_keep_the_original_order_when_an_unseen_thread_moves() -> io::Result<()> {
     let home = tempfile::tempdir()?;
     let (service, grant) = fixture(home.path())?;
@@ -365,6 +387,11 @@ async fn only_registered_tools_can_be_discovered_and_loaded() -> io::Result<()> 
     }));
     assert!(!normal.iter().any(|tool| tool["name"] == "tool_search"));
     assert!(!normal.iter().any(|tool| tool["name"] == "ice_workflow"));
+    assert!(
+        !normal
+            .iter()
+            .any(|tool| tool["name"] == "ice_background_wait")
+    );
     let proxy_call = |args: Value| {
         request(
             &grant,
@@ -374,6 +401,17 @@ async fn only_registered_tools_can_be_discovered_and_loaded() -> io::Result<()> 
         .insert_header((DEFERRED_HEADER, "deferred-proxy"))
         .to_request()
     };
+    let unavailable: Value = test::call_and_read_body_json(
+        &app,
+        proxy_call(json!({"name":"ice_background_wait","arguments":{"taskIds":["mock"]}})),
+    )
+    .await;
+    assert_eq!(unavailable["result"]["isError"], true);
+    assert!(
+        unavailable["result"]["structuredContent"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Claude Code"))
+    );
     let reply: Value = test::call_and_read_body_json(
         &app,
         proxy_call(json!({
@@ -438,6 +476,20 @@ async fn only_registered_tools_can_be_discovered_and_loaded() -> io::Result<()> 
             .expect("loaded tool list")
             .iter()
             .any(|tool| tool["name"] == "ice_project_list")
+    );
+    service.edit(|workspace| {
+        workspace.thread_mut("caller")?.model.instance_id = "claude".into();
+        Ok(())
+    })?;
+    let claude: Value =
+        test::call_and_read_body_json(&app, request(&grant, "tools/list", json!({})).to_request())
+            .await;
+    assert!(
+        claude["result"]["tools"]
+            .as_array()
+            .expect("Claude tools")
+            .iter()
+            .any(|tool| tool["name"] == "ice_background_wait")
     );
     service.shutdown().await;
     Ok(())

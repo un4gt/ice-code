@@ -45,6 +45,7 @@ if (args[0] === "--version") {
       if (frame.request.subtype === "initialize") {
         preToolHooks = frame.request.hooks?.PreToolUse;
         writeFileSync("fixture-initialize.json", JSON.stringify(args));
+        writeFileSync("fixture-append.json", JSON.stringify(frame.request.appendSystemPrompt ?? null));
         answer(frame.request_id, {
           commands: [{ name: "review", description: "Review changes", argumentHint: "" }], output_style: "default", available_output_styles: ["default"],
           models: [{ value: "sonnet", displayName: "Sonnet", supportsEffort: true, supportedEffortLevels: ["high", "xhigh"] }],
