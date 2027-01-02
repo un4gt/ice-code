@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "ice"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3244,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-cli"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-mcp"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "ice-code-server"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "actix-files",
  "actix-web",
@@ -3341,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "ice-delivery"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "serde",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "clap",
  "embed-resource",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-app"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-code-server",
@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-client"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "async-trait",
  "cosmic-text",
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-composer"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "cosmic-text",
  "ice",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-environments"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice-desktop-i18n",
  "ice-ui",
@@ -3466,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-i18n"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "serde",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-panels"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-code-server",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-platform"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-settings"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-desktop-client",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-syntax"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "flate2",
  "ice",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-terminal"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "alacritty_terminal",
  "cosmic-text",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-transcript"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-updater"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-desktop-i18n",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "ice-desktop-usage"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-desktop-client",
@@ -3674,11 +3674,11 @@ dependencies = [
 
 [[package]]
 name = "ice-grammar-api"
-version = "0.8.6"
+version = "0.8.7"
 
 [[package]]
 name = "ice-grammars"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice-grammar-api",
  "tree-sitter-bash",
@@ -3699,14 +3699,14 @@ dependencies = [
 
 [[package]]
 name = "ice-iced-text"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "iced_graphics",
 ]
 
 [[package]]
 name = "ice-provider"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-acp"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "blake3",
  "futures-util",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-antigravity"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-claude"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3789,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-codex"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "futures-util",
  "ice",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-opencode"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "actix-web",
  "base64 0.22.1",
@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "ice-provider-pi"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "actix-web",
  "base64 0.22.1",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "ice-server-mcp"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "futures-util",
  "ice",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "ice-session"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "async-trait",
  "ice",
@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "ice-setup"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "embed-resource",
  "sha2 0.11.1",
@@ -3888,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "ice-ssh"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "glob",
  "serde",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "ice-ui"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ice",
  "ice-desktop-i18n",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "ice-workspace"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3961,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "iced-code-editor"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "iced",
  "iced_graphics",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "iced-context-window"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "iced",
  "shadcn-iced",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "iced-cpui"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "cpui-render",
  "ice-iced-text",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "iced-virtual-list"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "iced",
 ]
