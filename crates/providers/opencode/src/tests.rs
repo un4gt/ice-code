@@ -531,6 +531,8 @@ async fn location_catalog_prompt_approvals_and_final_events() -> io::Result<()> 
         image: false,
     }];
     let mut request = turn_request(&session, &options, &files);
+    // The turn's explicit high setting must supersede the variant in the saved slug.
+    request.model = Some("fake/family/model#low");
     request.workspace = Some(&fixture.cwd);
     let turn = timeout(TEST_TIMEOUT, provider.start_turn(request)).await??;
     fixture.begin(&turn);

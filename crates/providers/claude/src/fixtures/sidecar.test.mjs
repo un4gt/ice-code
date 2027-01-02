@@ -464,6 +464,27 @@ test("waits for named background tasks and stops only the named workflow", async
   await finish(host, turn, "interrupted");
 });
 
+test("explicit effort overrides the settings environment for that turn only", async (t) => {
+  const { cwd, connect } = await workspace(t);
+  const host = connect();
+  const path = join(cwd, "settings.ds.json");
+  const defaults = { env: { CLAUDE_CODE_EFFORT_LEVEL: "max", OTHER_SETTING: "keep" } };
+  await writeFile(path, JSON.stringify(defaults));
+  await boot(host, false, { launch_args: ["--settings", path], auto_compact_window: 786432 });
+
+  const session = randomUUID();
+  for (const [index, effort] of ["high", "low", null].entries()) {
+    const turn = start(host, session, "ordinary", { resume: index > 0, effort });
+    await finish(host, turn, "completed");
+    const args = await jsonFile(cwd, "fixture-initialize.json");
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+    assert.equal(settings.env.CLAUDE_CODE_EFFORT_LEVEL, effort ?? "max");
+    assert.equal(settings.env.OTHER_SETTING, "keep");
+    assert.equal(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "786432");
+  }
+  assert.deepEqual(await jsonFile(cwd, "settings.ds.json"), defaults);
+});
+
 test("passes instance launch arguments as argv and merges the compaction threshold with turn settings", async (t) => {
   const { cwd, connect } = await workspace(t);
   const host = connect();

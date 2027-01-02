@@ -170,6 +170,8 @@ function optionsFor(run, start, sdk) {
     permissionMode: start.plan ? "plan" : mode,
     ...(mode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
     settings: {
+      // Claude Code gives this variable priority over the SDK's --effort flag.
+      ...(start.effort ? { env: { CLAUDE_CODE_EFFORT_LEVEL: start.effort } } : {}),
       ...(start.fast != null ? { fastMode: start.fast } : {}),
       permissions: { ask: [...askFor, "ExitPlanMode"] },
     },

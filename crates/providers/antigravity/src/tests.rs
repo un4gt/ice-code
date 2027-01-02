@@ -607,7 +607,10 @@ async fn antigravity_model_switch_compaction_and_checkpoint_fallback_emit_events
             workspace: Some(root.path()),
             text: "switch-and-compact",
             context: &[],
-            options: &TurnOptions::default(),
+            options: &TurnOptions {
+                reasoning_effort: Some("high".into()),
+                ..TurnOptions::default()
+            },
             output_instructions: None,
             files: &[],
         })

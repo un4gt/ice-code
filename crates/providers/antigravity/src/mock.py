@@ -99,10 +99,16 @@ for line in sys.stdin:
         assert authenticated or environment_login
         if call == "session/resume":
             assert params["sessionId"] == session_id
-        result = {"sessionId":session_id,"configOptions":options("fixture-model")}
+        current_options = options("fixture-model")
+        result = {"sessionId":session_id,"configOptions":current_options}
     elif call == "session/set_config_option":
-        assert params["configId"] == "model" and params["value"] in ["alternate","fixture-model"]
-        result = {"configOptions":options(params["value"])}
+        option = next(item for item in current_options if item["id"] == params["configId"])
+        assert any(choice["value"] == params["value"] for choice in option["options"])
+        if option["id"] == "model":
+            current_options = options(params["value"])
+        else:
+            option["currentValue"] = params["value"]
+        result = {"configOptions":current_options}
     elif call == "session/prompt":
         assert "_meta" not in params
         assert "ask_question" not in json.dumps(params["prompt"])
@@ -175,6 +181,7 @@ for line in sys.stdin:
             emit({"id":message["id"],"result":{"stopReason":"end_turn"}})
             continue
         if text == "switch-and-compact":
+            assert next(item for item in current_options if item["id"] == "thinking")["currentValue"] == "high"
             update("usage_update", used=77, size=1000)
             update("config_option_update", configOptions=options("alternate"))
             update("usage_update", used=88, size=2000)

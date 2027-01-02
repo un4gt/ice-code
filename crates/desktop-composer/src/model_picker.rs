@@ -319,12 +319,17 @@ impl Selection {
             .is_none()
             .then(|| context.defaults.options(model))
             .flatten();
+        let saved = context
+            .thread
+            .filter(|thread| model.matches(&thread.model))
+            .and_then(|thread| thread.metadata.model_options.as_ref());
         let last_model = context
             .thread
             .and_then(|thread| thread.runs.last())
             .filter(|run| model.matches(&run.model));
         let reasoning_effort = [
             self.options.reasoning_effort.as_ref(),
+            saved.and_then(|options| options.reasoning_effort.as_ref()),
             last_model.and_then(|run| run.options.reasoning_effort.as_ref()),
             defaults.and_then(|options| options.reasoning_effort.as_ref()),
             model.entry.default_reasoning_effort.as_ref(),
@@ -336,12 +341,7 @@ impl Selection {
         let speed = model.entry.supports_fast.then(|| {
             self.options
                 .speed
-                .or_else(|| {
-                    context
-                        .thread
-                        .filter(|thread| model.matches(&thread.model))
-                        .and_then(|thread| thread.metadata.model_options.as_ref()?.speed)
-                })
+                .or_else(|| saved.and_then(|options| options.speed))
                 .or_else(|| last_model.and_then(|run| run.options.speed))
                 .or_else(|| defaults.and_then(|options| options.speed))
                 .or(model.selected_fast_alias.then_some(ModelSpeed::Fast))
@@ -657,6 +657,67 @@ mod tests {
     use ice_ui::{style::Appearance, test_interface::Interface};
     use iced::{Event, Size, mouse};
     use serde_json::json;
+
+    #[test]
+    fn selected_effort_precedes_saved_thread_effort_and_previous_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalogs: ProviderCatalogs = serde_json::from_value(json!({"pi": {
+            "instance_id": "pi", "display_name": "Pi", "driver": "pi",
+            "enabled": true, "available": true, "installed": true, "checked_at": "",
+            "models": [
+                {"slug": "first", "name": "First", "is_default": true, "supports_fast": false,
+                 "reasoning_efforts": ["low", "medium", "high"], "default_reasoning_effort": "medium"},
+                {"slug": "other", "name": "Other", "is_default": false, "supports_fast": false,
+                 "reasoning_efforts": ["low", "medium", "high"], "default_reasoning_effort": "medium"}
+            ]
+        }}))?;
+        let mut workspace = Workspace::default();
+        workspace.add_project("p".into(), Default::default(), "Project".into(), None)?;
+        let model = |slug: &str| ModelSelection {
+            instance_id: "pi".into(),
+            model: slug.into(),
+        };
+        workspace.open_thread("t".into(), "p".into(), "Test".into(), model("first"))?;
+        let thread = workspace.thread_mut("t")?;
+        let options = |effort: &str| TurnOptions {
+            reasoning_effort: Some(effort.into()),
+            ..Default::default()
+        };
+        thread.begin_with_options("m1".into(), "Hello".into(), None, options("low"))?;
+        thread
+            .runs
+            .last_mut()
+            .ok_or("run")?
+            .finish(ice::orchestration::RunStatus::Completed, None);
+        thread.metadata.model_options = Some(options("high"));
+
+        let thread = workspace.threads.get("t").ok_or("missing thread")?;
+        let context = Context::available(
+            Some(&catalogs),
+            Some(thread),
+            &[],
+            Defaults::new(&workspace, Some("p")),
+        )
+        .ok_or("context")?;
+        let mut selection = Selection::default();
+        let effort = |selection: &Selection| selection.request(context)?.1.reasoning_effort;
+        assert_eq!(effort(&selection).as_deref(), Some("high"));
+        let mut picker = ModelPicker::default();
+        let _ = picker.update(Message::Toggle, &mut selection, Some(context));
+        let _ = picker.update(
+            Message::Reasoning("low".into()),
+            &mut selection,
+            Some(context),
+        );
+        assert_eq!(effort(&selection).as_deref(), Some("low"));
+        let _ = picker.update(
+            Message::Select(model("other")),
+            &mut selection,
+            Some(context),
+        );
+        assert_eq!(effort(&selection).as_deref(), Some("medium"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn clicking_fast_then_standard_changes_the_submitted_tier()

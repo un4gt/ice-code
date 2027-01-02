@@ -351,7 +351,8 @@ async fn switches_service_tier_without_changing_pi_thinking() -> io::Result<()> 
     for speed in [ModelSpeed::Fast, ModelSpeed::Standard] {
         let options = TurnOptions {
             speed: Some(speed),
-            reasoning_effort: Some("xhigh".into()),
+            // The fixture resets thinking to xhigh when switching models.
+            reasoning_effort: Some("low".into()),
             ..full_access()
         };
         let turn = pi
@@ -377,8 +378,8 @@ async fn switches_service_tier_without_changing_pi_thinking() -> io::Result<()> 
     assert_eq!(
         bodies,
         [
-            json!({"reasoning":"xhigh", "service_tier":"priority"}),
-            json!({"reasoning":"xhigh"})
+            json!({"reasoning":"low", "service_tier":"priority"}),
+            json!({"reasoning":"low"})
         ]
     );
     pi.shutdown().await

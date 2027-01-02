@@ -23,6 +23,8 @@ cargo build --locked --release --workspace --bins
 
 共享分派层按实例和工作目录持有 `Claude`，以 `probe` 的结果更新目录，并在释放连接时调用 `shutdown`。首轮生成会话 UUID，SDK 的 `init` 或 `result` 帧确认该 UUID。通常后续轮以同一 UUID 和 `connect` 的绝对工作目录恢复。首轮在确认前失败时，跨进程恢复可能报告缺少会话记录。
 
+会话明确指定思考级别时，桥接层会同时设置 SDK 的 `effort` 和本次查询的 `settings.env.CLAUDE_CODE_EFFORT_LEVEL`。这样即使个人配置或实例的 `--settings` 文件中指定了 `max`，会话仍可选择 `high`。清空选择后，新查询沿用 Claude 自身的配置。原配置文件保持不变。
+
 运行中可选择插入追问（Steer），也可将已排队的消息立即发送。桥接层将文字和附件以 `priority: "now"` 写入同一个 Claude 查询。Claude 可能先结束上一段输出，再处理追问，ICE Code 将这两段归入同一轮。更换权限或切换计划模式时，消息排入新一轮。
 
 写入成功只表示已提交。只有 Claude 报告对应 UUID 已开始处理或在响应中回显该 UUID，ICE Code 才标记为已接收。未确认的消息可在本轮结束后恢复到草稿，重发前请核对对话。手动指定 `sidecar_path` 的离线部署需要同步更新桥接脚本。
